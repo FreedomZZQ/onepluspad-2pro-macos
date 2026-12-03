@@ -191,6 +191,12 @@ def storage_driver(persistent=False):
                    destination=Path('/build/persistent-kexts') if persistent else OUTPUT)
 
 
+def apply_usb_series(stage, directory):
+    for name in (directory / 'series').read_text().splitlines():
+        if name and not name.startswith('#'):
+            run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage, '-i', directory / name)
+
+
 def usb_host():
     import shutil
     board = PROJECT / 'boards/erhai/board.toml'
@@ -207,9 +213,7 @@ def usb_host():
             'tooling/k27/k27_tree.py', 'tooling/k27/kext/PianoUsbHostStackA2.json')
         with tarfile.open(archive) as files:
             files.extractall(stage, filter='data')
-        for name in ('erhai-usb-host.patch', 'erhai-usb-host-loan.patch', 'session-lifecycle.patch', 'nub-interrupt.patch',
-                     'host-role.patch'):
-            run('patch', '--batch', '--fuzz=0', '-p1', '-d', stage, '-i', host / name)
+        apply_usb_series(stage, host)
         pkg = stage / 'package'
         compile_driver('PianoUsbHost', [pkg / 'PianoUsbHost/PianoUsbHost.cpp'],
                        [pkg / name for name in ('PianoUsbHost', 'PianoDwc3', 'PianoPower', 'include')] + [INCLUDE],
@@ -248,9 +252,7 @@ def usb_driver():
             'package/PianoUsbHost/SmmuIdentity.h', 'package/common/PianoIrq.h')
         with tarfile.open(archive) as files:
             files.extractall(stage, filter='data')
-        for patch in ('erhai-usb.patch', 'usb-output-queue.patch', 'usb-wedge-recovery.patch', 'usb-host-repeater.patch'):
-            run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
-                '-i', DRIVERS / 'soc/usb/patches' / patch)
+        apply_usb_series(stage, DRIVERS / 'soc/usb/patches')
         usb = stage / 'package/PianoDwc3'
         compile_driver('PianoDwc3', [usb / 'PianoDwc3.cpp', usb / 'PianoUsbNet.cpp'],
                        [usb, *(PACKAGE / d for d in ('PianoKeyboard', 'PianoBacklight', 'PianoBluetooth', 'PianoPower')),

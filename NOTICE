@@ -462,6 +462,11 @@ USB host controller and Type-C observations
   original PianoUsbHost/UPSTREAM and PianoXhciHost/UPSTREAM for credits.
   The power provider uses PortEvents, the PAN codec and UsbcObservation from
   the existing audio/power source at 3365412ecd7bfe63fd7a7c83e309a25c8bec6119.
+  The DWC3 xHCI 64-bit register write order, Supported Protocol capability
+  decoding and eUSB2 repeater readback follow
+  drivers/usb/{dwc3/host.c,host/xhci-mem.c,host/xhci.h} and
+  drivers/phy/qualcomm/phy-qcom-eusb2-repeater.c in yzddmr6/linux-sm8750 at
+  658c139dd9f3f51acd019545febb65f7a7956be2 (pins/usb-host.lock.toml).
 
 SM8750 Iris video decoding
   Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 3365412ecd7bfe63fd7a7c83e309a25c8bec6119

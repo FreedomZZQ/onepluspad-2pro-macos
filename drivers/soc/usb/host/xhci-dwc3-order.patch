@@ -1,0 +1,459 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
+--- a/package/PianoUsbHost/PianoUsbHost.cpp
++++ b/package/PianoUsbHost/PianoUsbHost.cpp
+@@ -514,14 +514,21 @@
+       continue;
+     }
+     bzero(cached, bytes);
+-    cleanToPoc(cached, bytes);
+-    IOMemoryMap *m = b->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+-    if (!m) {
+-      b->complete();
+-      b->release();
+-      continue;
++    if (gArgs.smmu == 2) {
++      // Stage-1 identity map uses WB-IS attributes (SmmuIdentity.h); match CPU
++      // attributes to avoid ARMv8 mismatched-attribute aliasing (ARM ARM B2.8).
++      dsb();
++      gDma = {b, nullptr, cached, pa, bytes, i == 0};
++    } else {
++      cleanToPoc(cached, bytes);
++      IOMemoryMap *m = b->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
++      if (!m) {
++        b->complete();
++        b->release();
++        continue;
++      }
++      gDma = {b, m, reinterpret_cast<uint8_t *>(m->getVirtualAddress()), pa, bytes, i == 0};
+     }
+-    gDma = {b, m, reinterpret_cast<uint8_t *>(m->getVirtualAddress()), pa, bytes, i == 0};
+   }
+   return gDma.va != nullptr;
+ }
+@@ -671,8 +678,9 @@
+     stage(-12, "no 64 KiB aligned contiguous DMA region");
+     return false;
+   }
+-  note("dma: %#x bytes at %#llx (%s), write-combined CPU mapping %p", gDma.bytes, (unsigned long long)gDma.bus,
+-       gDma.below4g ? "below 4 GiB: the 64-bit halves' order cannot matter" : "above 4 GiB: high halves first", gDma.va);
++  note("dma: %#x bytes at %#llx (%s), %s CPU mapping %p", gDma.bytes, (unsigned long long)gDma.bus,
++       gDma.below4g ? "below 4 GiB: the 64-bit halves' order cannot matter" : "above 4 GiB: ERSTBA high half first",
++       gArgs.smmu == 2 ? "coherent" : "write-combined", gDma.va);
+   pr.rings.l = l;
+   pr.rings.bus = gDma.bus;
+   stage(13, "xHCI halt and HCRST");
+--- a/package/PianoUsbHost/UsbHostSurvey.h
++++ b/package/PianoUsbHost/UsbHostSurvey.h
+@@ -128,6 +128,7 @@
+   uint8_t major = 0, minor = 0, portOffset = 0, portCount = 0;
+   uint32_t name = 0;     // "USB " = 0x20425355
+   uint32_t ports = 0;    // dword 2 whole: the port offset and count, the protocol-defined bits 27:16 (USB 2: HLC, BLC), PSIC 31:28
++  uint8_t slotType = 0;  // dword 3 bits 4:0: xHCI 1.2 Table 7-10 Protocol Slot Type
+ };
+ struct Xhci {
+   bool caps = false, sane = false, walked = false;
+@@ -163,6 +164,74 @@
+   x.rtsOff = x.cap[6] & ~0x1fu;
+   x.sane = capsSane(x);
+ }
++// Walk xHCI Supported Protocol extended capabilities (xHCI 1.2 §7.2;
++// linux-sm8750@658c139dd drivers/usb/host/xhci-mem.c xhci_add_in_port).
++template <class Load> bool walkProtocols(Xhci &x, Load &&load)
++{
++  x.xcapCount = 0;
++  x.protocolCount = 0;
++  x.why = "";
++  if (!x.sane) {
++    x.why = "the capability words are not an xHCI's";
++    return false;
++  }
++  uint32_t at = x.xecp * 4;
++  uint32_t covered = 0;
++  while (x.xcapCount < kXcapMax) {
++    if (at < sizeof(x.cap) || at + 16 > kXhciBytes) {
++      x.why = "an extended capability points outside the window";
++      return false;
++    }
++    const uint32_t head = load(kXhci + at);
++    if (!head || head == ~0u) {
++      x.why = "invalid extended capability header";
++      return false;
++    }
++    const uint8_t id = uint8_t(head & 0xffu);
++    const uint32_t next = (head >> 8) & 0xffu;
++    x.xcapIds[x.xcapCount++] = id;
++    if (id == kXcapProtocol && x.protocolCount < 4) {
++      const uint32_t name = load(kXhci + at + 4);
++      const uint32_t ports = load(kXhci + at + 8);
++      const uint32_t proto = load(kXhci + at + 12);
++      const uint8_t major = uint8_t(head >> 24);
++      const uint8_t first = uint8_t(ports & 0xffu);
++      const uint8_t count = uint8_t((ports >> 8) & 0xffu);
++      const unsigned psic = ports >> 28;
++      if (name != 0x20425355u || !major || !first || !count || unsigned(first) + unsigned(count) - 1u > x.maxPorts ||
++          at > kXhciBytes - 16 - 4 * psic || (next && next < 4 + psic)) {
++        x.why = "invalid supported protocol capability";
++        return false;
++      }
++      uint32_t mask = 0;
++      for (unsigned i = 0; i < count; ++i) mask |= 1u << (first - 1 + i);
++      if (covered & mask) {
++        x.why = "overlapping root port protocol ranges";
++        return false;
++      }
++      covered |= mask;
++      Protocol &p = x.protocols[x.protocolCount++];
++      p.minor = uint8_t(head >> 16);
++      p.major = major;
++      p.name = name;
++      p.ports = ports;
++      p.portOffset = first;
++      p.portCount = count;
++      p.slotType = uint8_t(proto & 0x1fu);
++    }
++    if (!next) {
++      const uint32_t allPorts = (1u << x.maxPorts) - 1u;
++      if (covered != allPorts) {
++        x.why = "root ports missing from supported protocol capabilities";
++        return false;
++      }
++      return true;
++    }
++    at += next * 4;
++  }
++  x.why = "more extended capabilities than listed";
++  return false;
++}
+ // level: piano-usbhost-xhci (0 none, 1 capabilities when clocked + the rest in host/OTG mode, 2 the rest in any mode)
+ template <class Load> Xhci surveyXhci(const Clocks &c, const Core &k, unsigned level, Load &&load)
+ {
+@@ -192,32 +261,7 @@
+   x.usbSts = load(op + kOpUsbSts);
+   x.pageSize = load(op + kOpPageSize);
+   x.config = load(op + kOpConfig);
+-  // Extended capabilities: bounded walk inside the window, each entry 4-byte aligned and below the window's end.
+-  uint32_t at = x.xecp * 4;
+-  x.why = "";
+-  while (x.xcapCount < kXcapMax) {
+-    if (at + 16 > kXhciBytes) {
+-      x.why = "an extended capability points outside the window";
+-      break;
+-    }
+-    const uint32_t head = load(kXhci + at);
+-    const uint8_t id = uint8_t(head & 0xffu);
+-    x.xcapIds[x.xcapCount++] = id;
+-    if (id == kXcapProtocol && x.protocolCount < 4) {
+-      Protocol &p = x.protocols[x.protocolCount++];
+-      p.minor = uint8_t(head >> 16);
+-      p.major = uint8_t(head >> 24);
+-      p.name = load(kXhci + at + 4);
+-      const uint32_t ports = load(kXhci + at + 8);
+-      p.ports = ports;
+-      p.portOffset = uint8_t(ports & 0xffu);
+-      p.portCount = uint8_t((ports >> 8) & 0xffu);
+-    }
+-    const uint32_t next = (head >> 8) & 0xffu;
+-    if (!next) break;
+-    at += next * 4;
+-  }
+-  if (x.xcapCount == kXcapMax) x.why = "more extended capabilities than listed";
++  (void)walkProtocols(x, load);
+   const unsigned ports = x.maxPorts < 16 ? x.maxPorts : 16;
+   for (unsigned i = 0; i < ports; ++i) x.portsc[i] = load(op + kOpPortBase + kOpPortStride * i);
+   x.portCount = ports;
+--- a/package/PianoUsbHost/XhciHost.h
++++ b/package/PianoUsbHost/XhciHost.h
+@@ -18,7 +18,7 @@
+ //
+ // Rules this file keeps (and the tests check): nothing is stored unless glueClocked() read true first; a QSCRATCH store only right
+ // after glueClocked() read true again; no xHCI register is stored before GCTL.PRTCAPDIR reads host; HCRST only while halted; every
+-// 64-bit register (DCBAAP, CRCR, ERSTBA, ERDP) high half first (Linux's write-64-hi-lo-quirk for every DWC3 host); a PORTSC store
++// 64-bit register written in its Linux DWC3 order (ERSTBA high half first, DCBAAP/CRCR/ERDP low half first); a PORTSC store
+ // never carries PED (write-1-to-clear: it would disable the port) and clears only the change bits it means to; the rings stay inside
+ // the region, 64-byte aligned, the scratchpad pages page aligned, nothing crosses a 64 KiB boundary; no interrupt is enabled (USBCMD
+ // INTE and IMAN.IE stay 0, GEVNTSIZ masked: H5 polls, SPI 133 stays quiet).
+@@ -47,10 +47,16 @@
+   if (waited) *waited = t;
+   return false;
+ }
+-// A 64-bit register as two 32-bit stores, the high half first (Linux's write-64-hi-lo-quirk, which every DWC3 host gets; SUN saw
+-// the same order in Xiaomi's stock kernel).
++// linux-sm8750@658c139dd uses lo_hi_writeq() for DCBAAP, CRCR and ERDP
++// (drivers/usb/host/xhci.h:1770) and hi_lo_writeq() only for ERSTBA under
++// XHCI_WRITE_64_HI_LO (drivers/usb/host/xhci-mem.c:2348).
+ template <class Hal> void wr64(Hal &h, uint64_t pa, uint64_t v)
+ {
++  h.wr(pa, uint32_t(v));
++  h.wr(pa + 4, uint32_t(v >> 32));
++}
++template <class Hal> void writeErstBase(Hal &h, uint64_t pa, uint64_t v)
++{
+   h.wr(pa + 4, uint32_t(v >> 32));
+   h.wr(pa, uint32_t(v));
+ }
+@@ -381,6 +387,11 @@
+   r.resetUs += cnr;
+   r.usbcmd = h.rd(at.op + kOpUsbCmd);
+   r.usbsts = h.rd(at.op + kOpUsbSts);
++  if ((r.usbcmd & (kUsbCmdRun | kUsbCmdHcrst)) ||
++      (r.usbsts & (kUsbStsHalted | kUsbStsCnr)) != kUsbStsHalted) {
++    r.why = "the reset did not leave xHCI halted and ready";
++    return r;
++  }
+   r.ok = true;
+   return r;
+ }
+@@ -441,8 +452,8 @@
+   const uint64_t ir = at.rt + kRtIr0;
+   wr(ir + kIrIman, kImanIp);   // a pending flag cleared, IE off
+   wr(ir + kIrErstsz, 1);
++  writeErstBase(h, ir + kIrErstba, r.bus + l.erst);
+   wr64(h, ir + kIrErdp, r.bus + l.evt);
+-  wr64(h, ir + kIrErstba, r.bus + l.erst);
+   res.stores += 8;   // the four 64-bit registers' halves
+   res.config = h.rd(at.op + kOpConfig);
+   res.dcbaap = rd64(h, at.op + kOpDcbaap);
+@@ -595,6 +606,14 @@
+   }
+   return 0;
+ }
++inline unsigned portSlotType(const Xhci &x, unsigned port)
++{
++  for (unsigned i = 0; i < x.protocolCount; ++i) {
++    const Protocol &p = x.protocols[i];
++    if (p.portCount && port >= p.portOffset && port < unsigned(p.portOffset) + p.portCount) return p.slotType;
++  }
++  return 0;
++}
+ struct PortsResult {
+   unsigned count = 0, powered = 0;
+   uint32_t before[16] = {}, after[16] = {};
+@@ -625,23 +644,83 @@
+   const char *why = "";
+   uint32_t before = 0, after = 0, waitedMs = 0;
+ };
+-// A USB 2 port's reset (PR; the reset change within timeoutMs: 50 ms nominal), then enabled and its speed. USB 3 ports reset
+-// themselves on connection (warm reset is not this test's).
+-template <class Hal> PortResetResult portReset(Hal &h, const Xhci &x, unsigned port, uint32_t timeoutMs = 500)
++// USB 2 root port debounce (USB 2.0 §7.1.7.3 Table 7-14 TATTDB 100 ms, Linux
++// hub_port_debounce 1500 ms total / 25 ms step), reset (Linux
++// hub_port_wait_reset 500 ms / 10 ms step), and recovery (USB 2.0 Table 7-14
++// TRSTRCY 10 ms, Linux hub_port_reset).
++template <class Hal>
++PortResetResult portReset(Hal &h, const Xhci &x, unsigned port, uint32_t timeoutMs = 500,
++                          bool (*powered)(void *) = nullptr, void *context = nullptr)
+ {
+   PortResetResult r;
+-  r.before = h.rd(portscAt(x, port));
++  const uint64_t reg = portscAt(x, port), op = xhciAt(x).op;
++  const auto running = [&]() {
++    if (powered && !powered(context)) return false;
++    const uint32_t cmd = h.rd(op + kOpUsbCmd), sts = h.rd(op + kOpUsbSts);
++    return cmd != ~0u && sts != ~0u && (cmd & (kUsbCmdRun | kUsbCmdHcrst)) == kUsbCmdRun &&
++           !(sts & (kUsbStsHalted | kUsbStsCnr | kUsbStsHse | kUsbStsHce));
++  };
++  if (portMajor(x, port) != 2) {
++    r.why = "not a USB 2 port";
++    return r;
++  }
++  if (!running()) {
++    r.why = "controller not running";
++    return r;
++  }
++  r.before = r.after = h.rd(reg);
+   if (!(r.before & kPortCcs)) {
+     r.why = "nothing connected";
+     return r;
+   }
+-  if (portMajor(x, port) != 2) {
+-    r.why = "not a USB 2 port";
++  if (r.before == ~0u || !(r.before & kPortPp) || (r.before & (kPortOca | kPortOcc | kPortPr | kPortWpr))) {
++    r.why = "port not ready for USB 2 reset";
++    return r;
++  }
++  if (r.before & kPortCsc) h.wr(reg, portNeutral(r.before) | kPortCsc);
++  uint32_t stableMs = 0;
++  for (uint32_t totalMs = 0; totalMs < 1500 && stableMs < 100; totalMs += 25) {
++    h.sleepMs(25);
++    if (!running()) {
++      r.why = "controller stopped during debounce";
++      return r;
++    }
++    r.after = h.rd(reg);
++    if (r.after == ~0u || (r.after & (kPortOca | kPortOcc))) {
++      r.why = "overcurrent during debounce";
++      return r;
++    }
++    if (!(r.after & kPortCcs) || !(r.after & kPortPp)) {
++      r.why = "detached during debounce";
++      return r;
++    }
++    if (r.after & kPortCsc) {
++      h.wr(reg, portNeutral(r.after) | kPortCsc);
++      stableMs = 0;
++    } else {
++      stableMs += 25;
++    }
++  }
++  if (stableMs < 100) {
++    r.why = "connection did not stabilize within 1500 ms";
+     return r;
+   }
+-  h.wr(portscAt(x, port), portNeutral(r.before) | kPortPr);
++  if (r.after & kPortPrc) h.wr(reg, portNeutral(r.after) | kPortPrc);
++  h.wr(reg, portNeutral(r.after) | kPortPr);
+   for (;;) {
+-    r.after = h.rd(portscAt(x, port));
++    if (!running()) {
++      r.why = "controller stopped during reset";
++      return r;
++    }
++    r.after = h.rd(reg);
++    if (r.after == ~0u || (r.after & (kPortOca | kPortOcc))) {
++      r.why = "overcurrent during reset";
++      return r;
++    }
++    if (!(r.after & kPortCcs) || !(r.after & kPortPp)) {
++      r.why = "detached during reset";
++      return r;
++    }
+     if ((r.after & kPortPrc) && !(r.after & kPortPr)) break;
+     if (r.waitedMs >= timeoutMs) {
+       r.why = "no port reset change within the timeout";
+@@ -651,8 +730,22 @@
+     r.waitedMs += 10;
+   }
+   portAck(h, x, port, r.after);
+-  if (!(r.after & kPortPed)) r.why = "the port is not enabled after the reset";
+-  else r.ok = true;
++  if (!(r.after & kPortPed)) {
++    r.why = "the port is not enabled after the reset";
++    return r;
++  }
++  h.sleepMs(10); // USB 2.0 Table 7-14 TRSTRCY (10 ms reset recovery).
++  if (!running()) {
++    r.why = "controller stopped during reset recovery";
++    return r;
++  }
++  r.after = h.rd(reg);
++  if (r.after == ~0u || (r.after & (kPortPp | kPortCcs | kPortPed)) != (kPortPp | kPortCcs | kPortPed) ||
++      (r.after & (kPortOca | kPortOcc))) {
++    r.why = "port dropped during reset recovery";
++    return r;
++  }
++  r.ok = true;
+   return r;
+ }
+ 
+--- a/package/PianoUsbHost/tests/xhcihost_host.cpp
++++ b/package/PianoUsbHost/tests/xhcihost_host.cpp
+@@ -5,7 +5,7 @@
+ //     that drops mid-switch stops the switch before the glue store: K:7dffd78b342d); no xHCI store before PRTCAPDIR reads host;
+ //   - the switch order (device halted, glue, DCTL.CSFTRST, GCTL soft reset by the policy, SUSPHY off, PRTCAPDIR host) and the way back
+ //     (PRTCAPDIR device, the PHY words and the VBUS/session override as found);
+-//   - the xHCI: HCRST only while halted, CNR waited for, every 64-bit register high half first, the rings inside the region and aligned,
++//   - the xHCI: HCRST only while halted, CNR waited for, high half first only for ERSTBA, the rings inside the region and aligned,
+ //     scratchpads handed over, no interrupt enabled, a No-Op completing with code 1 and its TRB's address, the command ring's link
+ //     after a wrap, event ring wrap and ERDP, a wrong completion code and a silent controller reported;
+ //   - the ports: power switched on, a connection seen, a USB 2 port reset to enabled + high speed, PED never stored as 1.
+@@ -45,7 +45,7 @@
+   uint64_t crcr = 0, dcbaap = 0, erstba = 0, erdp = 0;
+   uint32_t iman = 0, imod = 0, erstsz = 0;
+   uint32_t portsc[2] = {0, 0};
+-  bool deviceOnPort1 = true;
++  bool deviceOnPort1 = true, loseHaltOnReset = false;
+   int prReads = 0;
+   uint32_t completionCode = kCcSuccess;
+   bool silent = false;   // the controller never answers a doorbell
+@@ -55,8 +55,8 @@
+   uint64_t evtBase = 0;
+   uint32_t evtSize = 0, evtEnq = 0;
+   bool evtPcs = true;
+-  // the halves of 64-bit registers: the high half must come first
+-  std::map<uint64_t, bool> highWritten;
++  // the halves of 64-bit registers: the DWC3 ERSTBA quirk is register-specific
++  std::map<uint64_t, bool> firstHalfWritten;
+   // memory
+   std::vector<uint8_t> mem;
+   uint64_t bus = 0x0000000123450000ull;   // above 4 GiB: the high halves matter
+@@ -171,6 +171,7 @@
+     hcrstReads = 2;
+     cnrReads = 2;
+     usbsts |= kUsbStsCnr;
++    if (loseHaltOnReset) usbsts &= ~kUsbStsHalted;
+     crcr = dcbaap = erstba = erdp = 0;
+     evtSize = 0;
+     cmdDeq = 0;
+@@ -182,14 +183,13 @@
+   }
+   void write64(uint64_t base, uint64_t pa, uint32_t v, uint64_t &reg)
+   {
+-    if (pa == base + 4) {
+-      highWritten[base] = true;
+-      reg = (reg & 0xffffffffull) | uint64_t(v) << 32;
+-      return;
+-    }
+-    if (!highWritten[base]) violation("a 64-bit register's low half before its high half");
+-    highWritten[base] = false;
+-    reg = (reg & ~0xffffffffull) | v;
++    const bool highFirst = base == rt() + kRtIr0 + kIrErstba;
++    const bool high = pa == base + 4;
++    const bool first = high == highFirst;
++    if (first == firstHalfWritten[base]) violation("incorrect split register write order");
++    firstHalfWritten[base] = first;
++    if (high) reg = (reg & 0xffffffffull) | uint64_t(v) << 32;
++    else reg = (reg & ~0xffffffffull) | v;
+   }
+ 
+   uint32_t rd(uint64_t pa)
+@@ -302,7 +302,7 @@
+       if (pa == o + kOpConfig) { config = v; return; }
+       if (pa == o + kOpCrcr || pa == o + kOpCrcr + 4) {
+         write64(o + kOpCrcr, pa, v, crcr);
+-        if (pa == o + kOpCrcr) {
++        if (pa == o + kOpCrcr + 4) {
+           cmdDeq = crcr & ~0x3full;
+           cmdCcs = crcr & kCrcrRcs;
+           if (cmdDeq & 63) violation("command ring not 64-byte aligned");
+@@ -311,7 +311,7 @@
+       }
+       if (pa == o + kOpDcbaap || pa == o + kOpDcbaap + 4) {
+         write64(o + kOpDcbaap, pa, v, dcbaap);
+-        if (pa == o + kOpDcbaap && (dcbaap & 63)) violation("DCBAA not 64-byte aligned");
++        if (pa == o + kOpDcbaap + 4 && (dcbaap & 63)) violation("DCBAA not 64-byte aligned");
+         return;
+       }
+       for (unsigned i = 0; i < 2; ++i)
+@@ -606,14 +606,17 @@
+   TestHal h{m};
+   Xhci x = r.x;
+   x.protocolCount = 2;
+-  x.protocols[0] = {2, 0, 1, 1, 0x20425355};
+-  x.protocols[1] = {3, 0x10, 2, 1, 0x20425355};
++  x.protocols[0] = {2, 0, 1, 1, 0x20425355, 0, 7};
++  x.protocols[1] = {3, 0x10, 2, 1, 0x20425355, 0, 0};
+   CHECK(m.portsc[0] & kPortCcs);
++  const uint64_t resetStartUs = m.timeUs;
+   const PortResetResult pr = portReset(h, x, 1);
+   CHECK(pr.ok && (pr.after & kPortPed) && portSpeed(pr.after) == 3);
++  CHECK(m.timeUs >= resetStartUs + 110000);   // 100 ms debounce + 10 ms TRSTRCY
+   CHECK(!(m.portsc[0] & kPortPrc));   // acknowledged
+   CHECK(!portReset(h, x, 2).ok);      // nothing connected / USB 3
+   CHECK(portMajor(x, 1) == 2 && portMajor(x, 2) == 3 && portMajor(x, 3) == 0);
++  CHECK(portSlotType(x, 1) == 7 && portSlotType(x, 2) == 0);
+   Rings rings;
+   rings.l = r.l;
+   rings.bus = m.bus;
+@@ -660,6 +663,11 @@
+   const ResetResult rg = xhciReset(hg, xg);
+   CHECK(rg.ok && rg.wasRunning);
+   CHECK(clean(g));
++  CHECK(rg.usbcmd == 0 && (rg.usbsts & (kUsbStsHalted | kUsbStsCnr)) == kUsbStsHalted);
++  CHECK(g.xhciStores == 2 && g.doorbells == 0 && !g.dcbaap && !g.crcr && !g.erstba);
++  g.usbsts = kUsbStsHalted;
++  g.loseHaltOnReset = true;
++  CHECK(!xhciReset(hg, xg).ok && g.doorbells == 0);
+   // CNR that never clears.
+   Model n;
+   TestHal hn{n};

@@ -175,13 +175,16 @@ def usb_version():
     usb = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['usb']
     state = hashlib.sha256(json.dumps(usb, sort_keys=True).encode())
     state.update((REPO / 'pins/usb-host.lock.toml').read_bytes())
-    for path in sorted((REPO / 'drivers/soc/usb/host').iterdir()):
-        if path.suffix in ('.patch', '.json', '.py'):
-            state.update(path.name.encode() + path.read_bytes())
+    root = REPO / 'drivers/soc/usb'
+    sources = [REPO / 'drivers/soc/power/ErhaiUsbSupply.h']
+    for directory in ('host', 'hid', 'patches'):
+        folder = root / directory
+        if folder.is_dir():
+            sources.extend(p for p in folder.iterdir()
+                           if p.name == 'series' or p.suffix in ('.patch', '.json', '.py', '.h'))
+    for path in sorted(sources):
+        state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes())
     state.update(audio_tools()['compiler_inputs']())
-    for relative in ('drivers/soc/usb/patches/erhai-usb.patch', 'drivers/soc/usb/patches/usb-output-queue.patch',
-                     'drivers/soc/usb/patches/usb-wedge-recovery.patch', 'drivers/soc/usb/patches/usb-host-repeater.patch'):
-        state.update((REPO / relative).read_bytes())
     return state.hexdigest()
 
 

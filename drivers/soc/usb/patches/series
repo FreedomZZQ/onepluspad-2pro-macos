@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+erhai-usb.patch
+usb-output-queue.patch
+usb-wedge-recovery.patch
+usb-host-repeater.patch
+repeater-readback.patch

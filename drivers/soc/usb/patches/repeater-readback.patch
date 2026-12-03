@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 2438556c77c90c22c7b76e57eb8b40c44b35f1af
+--- a/package/PianoDwc3/PianoDwc3.cpp
++++ b/package/PianoDwc3/PianoDwc3.cpp
+@@ -2116,25 +2116,37 @@
+   (void)coldSpmiRead(kRepeaterPpid, kRepeaterStatus, &status);
+   note("hand-off: eUSB2 repeater %s tuning:%s (%s; found%s), status %02x", host ? "board" : "found", now,
+        !gRptSaved ? "NOT saved: nothing written" : ok ? "read back" : "NOT confirmed", found, status);
+-  if (!host) gRptSaved = false;
++  if (!host && ok) gRptSaved = false;
+   return ok;
+ }
+ 
+ // The eUSB2 repeater's mode, as Linux's dwc3 role switch sets it through the M31 PHY's set_mode (phy-qcom-eusb2-repeater.c,
+ // eusb2_repeater_set_mode): host forces the repeater's 19.2 MHz clock on (FORCE_EN_5 and FORCE_VAL_5 bit 6), device clears both,
+ // because nothing else resets them and a forced clock left behind breaks the device role. A release is always for host mode, so
+-// the release sets it and the reclaim clears it before the takeover, each after the tuning (repeaterTuning). A failed write is
+-// logged and the switch goes on, as in Linux.
++// the release sets it and the reclaim clears it before the takeover, each after the tuning (repeaterTuning).
+ bool repeaterMode(bool host)
+ {
+   using namespace pianohw;
++  uint8_t status = 0, enabled = 0;
++  if (host && (coldSpmiRead(kRepeaterPpid, kRepeaterStatus, &status) ||
++               coldSpmiRead(kRepeaterPpid, kRepeaterEnable, &enabled) ||
++               !(status & kRptOk) || !(enabled & kRptEnable))) {
++    note("hand-off: eUSB2 repeater not ready for host mode: status %02x enable %02x", status, enabled);
++    return false;
++  }
+   const bool tuned = repeaterTuning(host);
+-  const uint8_t value = host ? kRptClk19p2 : 0;
+-  int r = coldSpmiWrite(kRepeaterPpid, kRptForceEn5, value);
+-  if (!r) r = coldSpmiWrite(kRepeaterPpid, kRptForceVal5, value);
+-  uint8_t en = 0xff, val = 0xff;
+-  const bool read = !coldSpmiRead(kRepeaterPpid, kRptForceEn5, &en) && !coldSpmiRead(kRepeaterPpid, kRptForceVal5, &val);
+-  const bool ok = !r && read && en == value && val == value;
++  if (host && !tuned) return false;
++  uint8_t en = 0, val = 0;
++  int r = coldSpmiRead(kRepeaterPpid, kRptForceEn5, &en);
++  if (!r) r = coldSpmiRead(kRepeaterPpid, kRptForceVal5, &val);
++  const uint8_t bit = host ? kRptClk19p2 : 0;
++  const uint8_t wantEn = (en & ~kRptClk19p2) | bit;
++  const uint8_t wantVal = (val & ~kRptClk19p2) | bit;
++  if (!r && en != wantEn) r = coldSpmiWrite(kRepeaterPpid, kRptForceEn5, wantEn);
++  if (!r && val != wantVal) r = coldSpmiWrite(kRepeaterPpid, kRptForceVal5, wantVal);
++  en = val = 0xff;
++  const bool read = !r && !coldSpmiRead(kRepeaterPpid, kRptForceEn5, &en) && !coldSpmiRead(kRepeaterPpid, kRptForceVal5, &val);
++  const bool ok = read && (en & kRptClk19p2) == bit && (val & kRptClk19p2) == bit;
+   note("hand-off: eUSB2 repeater %s mode: FORCE_EN_5 %02x FORCE_VAL_5 %02x (%s, write %d)", host ? "host" : "device", en, val,
+        ok ? "read back" : "NOT confirmed", r);
+   return ok && tuned;
+@@ -2163,7 +2175,11 @@
+   gHal.note("hand-off: released to PianoUsbHost (%u): DCTL %08x DSTS %08x (%s); the console keeps its log for the replay", gHandoffReleases,
+             gHal.rd(DCTL), gHal.rd(DSTS), halted ? "halted" : "NOT halted within 100 ms");
+   __atomic_store_n(&gRoleSeen, 0xffu, __ATOMIC_RELAXED);   // PianoUsbHost changes the role: not known until GCTL is read again
+-  repeaterMode(true);
++  if (gArgs.spmi && !repeaterMode(true)) {
++    note("hand-off: eUSB2 repeater host mode unconfirmed; release refused");
++    handoffSet(kHoUnsafe);
++    return false;
++  }
+   handoffSet(kHoReleased);
+   return true;
+ }
+@@ -2184,7 +2200,11 @@
+         continue;
+       }
+       note("hand-off: reclaim %u: the core is back from PianoUsbHost: the takeover again", gHandoffReclaims);
+-      repeaterMode(false);
++      if (gArgs.spmi && !repeaterMode(false)) {
++        note("hand-off: eUSB2 repeater device mode unconfirmed; controller remains parked");
++        handoffSet(kHoFailed);
++        continue;
++      }
+       gCoreClocked = true;
+       gWatch.disarm();   // the controller has two users now: no cold start behind PianoUsbHost's back
+       if ((gArgs.smmu != 2 || identityVerify()) && takeover(false)) {
