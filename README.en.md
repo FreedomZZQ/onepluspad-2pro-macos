@@ -57,7 +57,7 @@ Demos and development updates are published on Xiaohongshu (RED) as [yzddmr6](ht
 | 🟡 | Bluetooth | Scans for nearby devices; pairing keyboards, mice and headphones is not yet supported |
 | 🟡 | Video playback | Hardware decoding is off by default; the CPU decodes in software, which plays normally at higher power consumption |
 | ❌ | External displays | Video output is not yet supported |
-| ❌ | USB-C peripherals | USB keyboards, mice and other devices are not yet recognized |
+| 🧪 | USB-C keyboard and mouse | Experimental USB 2.0 boot-protocol wired keyboard and relative mouse support (including hubs), returning to serial device mode on unplug; see [build option](docs/BUILD.en.md#usb-2-wired-keyboard-and-mouse) |
 | ❌ | Stock 67 W fast charging, deep standby | In development |
 | ❌ | Apple Account, iCloud, App Store, online system updates, FileVault | They depend on a Mac's security chip, which this device lacks |
 | ❌ | x86 apps | Only arm64 apps are supported |
