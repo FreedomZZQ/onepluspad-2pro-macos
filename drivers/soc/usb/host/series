@@ -5,3 +5,4 @@ session-lifecycle.patch
 nub-interrupt.patch
 host-role.patch
 xhci-dwc3-order.patch
+native-hid.patch

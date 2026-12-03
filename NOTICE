@@ -467,6 +467,10 @@ USB host controller and Type-C observations
   drivers/usb/{dwc3/host.c,host/xhci-mem.c,host/xhci.h} and
   drivers/phy/qualcomm/phy-qcom-eusb2-repeater.c in yzddmr6/linux-sm8750 at
   658c139dd9f3f51acd019545febb65f7a7956be2 (pins/usb-host.lock.toml).
+  The native USB 2.0 boot HID host and composite report routing follow the
+  xHCI 1.2, USB 2.0 and HID 1.11 specifications alongside
+  drivers/usb/{host/xhci*.c,core/hub.c} and drivers/hid/usbhid/hid-core.c in
+  the same Linux reference, and reuse PianoKeyboard's HID report descriptors.
 
 SM8750 Iris video decoding
   Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 3365412ecd7bfe63fd7a7c83e309a25c8bec6119

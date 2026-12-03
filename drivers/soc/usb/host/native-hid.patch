@@ -1,0 +1,309 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
+--- a/package/PianoUsbHost/PianoUsbHost.cpp
++++ b/package/PianoUsbHost/PianoUsbHost.cpp
+@@ -71,6 +71,9 @@
+ #include "ChargerPmic.h"
+ #include "../common/PianoIrq.h"
+ #include "UcsiClient.h"       // levels 3/4: the UCSI client (H4)
++#include "PhysicalHid.h"
++#include "NativeUsb2.h"
++#include <ErhaiUsbSupply.h>
+ #include "PortRole.h"         // the witnesses and the role switch
+ #include "UsbHandoff.h"       // PianoDwc3's side of the hand-off (package/PianoDwc3)
+ #include <PianoUsbcContract.h>   // PianoPower's USB-C relay (UCSI)
+@@ -94,6 +97,7 @@
+   uint32_t handoff, debounce, uor;                                    // levels 3 and 4
+ };
+ Args gArgs;
++bool gNativeMode;
+ uint64_t gHostDeadline;
+ 
+ uint32_t bootArg(const char *name, uint32_t fallback)
+@@ -146,6 +150,12 @@
+     gArgs.smmu = bootArg("piano-usbhost-smmu", 2);
+     if (gArgs.smmu > 2) gArgs.smmu = 2;
+   }
++  if (bootArg("erhai-usb2-hid", 0) == 1) {
++    gNativeMode = gArgs.level == 4 && gArgs.handoff == 5 && gArgs.smmu == 2 &&
++                  bootArg("piano-usb-handoff", 0) == 1 && bootArg("erhai-usb-otg", 0) == 1 &&
++                  bootArg("erhai-port-events", 1) != 0;
++    if (!gNativeMode) gArgs.handoff = 0;
++  }
+ }
+ // The level that runs: 1 and 2 (read only), 3 (the port notifications), 4 (the UCSI client too), 5 (our xHCI probe), 6 (Apple's xHCI
+ // on our nub); anything else runs as 2.
+@@ -663,7 +673,9 @@
+   const Xhci live = surveyXhci(surveyClocks(load), surveyCore(surveyClocks(load), load), 1, load);   // the walk: protocols per port
+   pr.x.protocolCount = live.protocolCount;
+   for (unsigned i = 0; i < live.protocolCount; ++i) pr.x.protocols[i] = live.protocols[i];
+-  RingLayout l = ringLayout(pr.x, gArgs.slots);
++  const unsigned wantSlots =
++      gNativeMode && gArgs.slots > erhaiphysical::kNativeSlots ? erhaiphysical::kNativeSlots : gArgs.slots;
++  RingLayout l = ringLayout(pr.x, wantSlots);
+   note("xHCI version %x.%02x, caplength %#x, %u slots (%u used), %u ports, %u scratchpad buffers, ERST max %u, AC64 %u CSZ %u PPC %u; "
+        "doorbells %#x runtime %#x; protocols %u; region %#x bytes%s%s",
+        pr.x.hciVersion >> 8, pr.x.hciVersion & 0xff, pr.x.capLength, pr.x.maxSlots, l.slots, pr.x.maxPorts, hcsScratchpads(pr.x.cap[2]),
+@@ -674,7 +686,8 @@
+     return false;
+   }
+   stage(12, "DMA region");
+-  if (!dmaAlloc(l.bytes)) {
++  const uint32_t bytes = gNativeMode ? erhaiphysical::nativeDmaBytes(l) : l.bytes;
++  if (!bytes || !dmaAlloc(bytes)) {
+     stage(-12, "no 64 KiB aligned contiguous DMA region");
+     return false;
+   }
+@@ -1589,11 +1602,53 @@
+ };
+ LiveHost gLive;
+ 
++erhaiphysical::NativeUsb2<KernelHal> gNative;
++uint64_t gNativeSupply;
++bool gNativeFailed;
++
++bool nativeSupply(void *)
++{
++  PianoUsbcObservation observed = {};
++  const uint64_t supply = erhai_usb_supply_observation(&observed);
++  return samePoweredHost(observed, nowMs(), gNativeSupply, supply);
++}
++
++int32_t physicalEndpoint(unsigned op, unsigned slot, unsigned dci, unsigned iface, unsigned protocol,
++                         const uint8_t *bytes, unsigned length)
++{
++  if (!gDwc3) return kIOReturnNotAttached;
++  erhaiphysicalhid::Request request;
++  request.operation = erhaiphysicalhid::Operation(op);
++  request.slot = uint8_t(slot);
++  request.dci = uint8_t(dci);
++  request.interfaceNumber = uint8_t(iface);
++  request.protocol = uint8_t(protocol);
++  request.length = uint8_t(length);
++  request.bytes = bytes;
++  return gDwc3->callPlatformFunction(erhaiphysicalhid::kFunctionName, false, &request, nullptr, nullptr, nullptr);
++}
++
++void closeNative()
++{
++  gNative.closeInputs();
++  gNative.reset();
++  gNativeFailed = false;
++}
++
++// 8 ms matches the standard 125 Hz USB 2.0 boot HID poll interval; SPI 133
++// stays masked while PianoDwc3 owns the device IRQ path.
++unsigned livePollPeriod() { return gNativeMode ? 8 : gArgs.period; }
++
+ // Host mode now (the switch, then our probe or Apple's xHCI). False: it did not work and the core is back in device mode.
+-bool liveUp(LiveHost &h)
++bool liveUp(LiveHost &h, uint64_t supply)
+ {
+   h.sessions++;
+   gReturnSafe = true;
++  if (gNativeMode) {
++    gNativeSupply = supply;
++    if (!sharedDomain(false)) { loanFailure("shared-domain"); return false; }
++    if (!nativeSupply(nullptr)) { loanFailure("source-withdrawn"); return false; }
++  }
+   if (gLoan.deadline && nowMs() >= gLoan.deadline) { loanFailure("loan-deadline"); return false; }
+   if (gArgs.handoff == 6) {
+     if (!sharedDomain(false)) { loanFailure("shared-domain"); return false; }
+@@ -1673,9 +1728,23 @@
+       gReturnSafe = hostEnd(&h.pr, h.sw, true);
+       return false;
+     }
+-    char ports[96];
+-    portsReport(h.pr, ports, sizeof ports);
+-    note("hand-off: host ports %s", ports);
++    if (gNativeMode) {
++      if (!gNative.start(gHal, h.pr.x, h.pr.rings, gDma.bytes, nativeSupply, physicalEndpoint)) {
++        note("USB2 enumeration failed at phase %u, fault %u", gNative.progress.phase, gNative.progress.fault);
++        loanFailure("physical-usb2");
++        closeNative();
++        gReturnSafe = hostEnd(&h.pr, h.sw, true);
++        return false;
++      }
++      gNativeFailed = false;
++      const auto &p = gNative.progress;
++      note("USB2 host active on port %u: devices %u, hubs %u, keyboards %u, mice %u, unsupported %u",
++           p.root, p.devices, p.hubs, p.keyboards, p.mice, p.unsupported);
++    } else {
++      char ports[96];
++      portsReport(h.pr, ports, sizeof ports);
++      note("hand-off: host ports %s", ports);
++    }
+     h.x = h.pr.x;
+     const unsigned count = h.x.maxPorts < 16 ? h.x.maxPorts : 16;
+     for (unsigned i = 1; i <= count; ++i) h.last[i - 1] = gHal.rd(portscAt(h.x, i)) & ~kPortChangeBits;
+@@ -1684,7 +1753,7 @@
+   gLoan.started();
+   note("usb-a2b loan HOST deadline-ms %llu root-port-up", (unsigned long long)gLoan.deadline);
+   h.start = nowMs();
+-  h.nextPoll = h.start + gArgs.period;
++  h.nextPoll = h.start + livePollPeriod();
+   h.changes = 0;
+   return true;
+ }
+@@ -1693,6 +1762,10 @@
+ // USB 2 connection reset with piano-usbhost-reset=1), or one sample of Apple's xHCI.
+ void livePoll(LiveHost &h)
+ {
++  if (gNativeMode) {
++    gNativeFailed = !gNative.poll();
++    return;
++  }
+   if (gArgs.handoff == 6) {
+     appleTick(h.x, h.apple);
+     return;
+@@ -1727,6 +1800,7 @@
+ {
+   if (!h.active) return true;
+   h.active = false;
++  if (gNativeMode) closeNative();
+   note("hand-off: host session %u ends after %llu s (%u port changes): back to device mode", h.sessions,
+        (unsigned long long)((nowMs() - h.start) / 1000), h.changes);
+   if (gArgs.handoff == 6) {
+@@ -1787,6 +1861,7 @@
+ {
+   using namespace pianoucsi;
+   const bool ucsiOn = gArgs.level == 4;
++  uint64_t supply = 0, lastAttemptSupply = 0;
+   stage(40, "port manager: ErhaiPower port events and shared connector status");
+   gRx.lock = IOSimpleLockAlloc();
+   if (!gRx.lock) return;
+@@ -1809,14 +1884,13 @@
+     // must never consume a controller loan or erase its own failure evidence.
+     if (!controllerClassPresent()) { stage(-40, "A2 class unavailable before release"); return; }
+   }
+-  if (gArgs.handoff && bootArg("piano-usbhost-test-loan", 0)) registerLoanSysctl();
++  if (!gNativeMode && gArgs.handoff && bootArg("piano-usbhost-test-loan", 0)) registerLoanSysctl();
+   PianoUsbcObservation previous = {};
+   if (gArgs.uor) note("ucsi: SET_UOR disabled: PianoPower owns the mailbox");
+   stage(41, "port manager: running (event-driven)");
+   bool first = true;   // the properties from the start ("waiting for PianoPower's DSP channel")
+   for (;;) {
+     const uint32_t seen = gPortWake.now();
+-    const uint64_t now = nowMs();
+     bool viewDirty = first;
+     first = false;
+     // Messages from the relay.
+@@ -1837,9 +1911,10 @@
+         lastPan[2] = uint8_t(p.svid);
+       }
+     }
++    const uint64_t now = nowMs();
+     if (ucsiOn) {
+       PianoUsbcObservation observed = {};
+-      piano_usbc_observation(&observed);
++      supply = erhai_usb_supply_observation(&observed);
+       const bool fresh = observePort(w, observed, now);
+       if (fresh != ready || observed.generation != previous.generation || observed.seq != previous.seq) {
+         if (observed.generation != previous.generation) w.panSeen = false;
+@@ -1865,11 +1940,18 @@
+     }
+     // A diagnostic request is allowed once only after CDC + ssh baseline;
+     // it does not claim to have negotiated VBUS or a Type-C host partner.
+-    bool diagnostic = __atomic_load_n(&gLoanRequest, __ATOMIC_ACQUIRE) == 1;
+-    const bool hostWitness = ready && v.known && v.connected && v.vbus == 1 && v.role.role == Role::host;
++    bool diagnostic = !gNativeMode && __atomic_load_n(&gLoanRequest, __ATOMIC_ACQUIRE) == 1;
++    if (gNativeMode && !gLive.active && supply && lastAttemptSupply && supply != lastAttemptSupply) {
++      // A new OTG attach can complete between polls while UCSI still shows host.
++      gLoan.disconnected();
++      rs.step(Role::device, false, now);
++      lastAttemptSupply = 0;
++    }
++    const bool sourceReady = !gNativeMode || (supply && (!gLive.active || supply == lastAttemptSupply));
++    const bool hostWitness = hostSourcePort(ready, v) && sourceReady;
+     SwitchAction a = rs.step(hostWitness ? Role::host : Role::device, v.connected, now);
+     if (!v.connected && !diagnostic) gLoan.disconnected();
+-    if (bootArg("piano-usbhost-test-loan", 0)) a = SwitchAction::none;
++    if (!gNativeMode && bootArg("piano-usbhost-test-loan", 0)) a = SwitchAction::none;
+     if (diagnostic && ready && w.ucsiReady && gLoan.phase == LoanPhase::idle && nowMs() >= __atomic_load_n(&gLoanRequestAt, __ATOMIC_ACQUIRE)) a = SwitchAction::toHost;
+     bool present = false;
+     if (gLive.active) {
+@@ -1880,10 +1962,12 @@
+         a = SwitchAction::toDevice;
+       } else if (gLoan.diagnostic) a = SwitchAction::none;
+     }
++    if (gNativeMode && gLive.active && gNativeFailed) a = SwitchAction::toDevice;
+     if (a == SwitchAction::toHost) {
+       if (!dwc3Owns || !sharedDomain(diagnostic)) {
+         rs.defer(nowMs() + 2000);
+       } else if (gLoan.begin(nowMs(), gArgs.diagnosticSeconds <= 3600 ? gArgs.diagnosticSeconds * 1000 : 0, diagnostic)) {
++        lastAttemptSupply = supply;
+         note("usb-a2b loan BEGIN budget-s %u diagnostic %u VBUS-witness %d", diagnostic ? gArgs.diagnosticSeconds : 0, diagnostic, v.vbus);
+         __atomic_store_n(&gLoanRequest, 2u, __ATOMIC_RELEASE);
+         uint32_t st = dwc3Ask(pianousb::kAskRelease, 2000);
+@@ -1892,7 +1976,7 @@
+         note("hand-off: release: %s", pianousb::handoffStateName(st));
+         gLoanFailure = "none";
+         if (!free) loanFailure("gadget-release");
+-        const bool ok = free && liveUp(gLive);
++        const bool ok = free && liveUp(gLive, lastAttemptSupply);
+         if (!ok) {
+           gLoan.returning();
+           bool reclaimed = st == pianousb::kHoDevice;
+@@ -1913,7 +1997,8 @@
+     }
+     if (gLive.active && nowMs() >= gLive.nextPoll) {
+       livePoll(gLive);
+-      gLive.nextPoll = nowMs() + gArgs.period;
++      if (gNativeMode && gNativeFailed) continue;
++      gLive.nextPoll = nowMs() + livePollPeriod();
+     }
+     // Sleep until woken or the next deadline (none: no timer at all).
+     uint64_t deadline = ucsiOn ? nowMs() + 1000 : 0;
+--- a/package/PianoUsbHost/PortRole.h
++++ b/package/PianoUsbHost/PortRole.h
+@@ -96,6 +96,22 @@
+   return a == SwitchAction::toHost ? "to host" : a == SwitchAction::toDevice ? "to device" : "none";
+ }
+ 
++inline bool hostSourcePort(bool fresh, const PortView &v)
++{
++  return fresh && v.known && v.connected && v.vbus == 1 && v.role.role == Role::host;
++}
++
++// Re-check both the UCSI connector state and ErhaiPower's active OTG supply
++// generation after blocking operations such as gadget release.
++inline bool samePoweredHost(const PianoUsbcObservation &observation, uint64_t now,
++                            uint64_t expected, uint64_t current)
++{
++  if (!expected || current != expected) return false;
++  PortWitnesses w;
++  const bool fresh = observePort(w, observation, now);
++  return hostSourcePort(fresh, portView(w));
++}
++
+ struct RoleSwitch {
+   bool enabled = false;
+   uint32_t debounceMs = 1000;
+--- a/package/PianoUsbHost/tests/ucsi_host.cpp
++++ b/package/PianoUsbHost/tests/ucsi_host.cpp
+@@ -21,6 +21,7 @@
+ using pianousbhost::Role;
+ using pianousbhost::RoleSwitch;
+ using pianousbhost::SwitchAction;
++using pianousbhost::samePoweredHost;
+ static int failures;
+ #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
+ 
+@@ -704,11 +705,17 @@
+   put32(s.status,1u<<19 | 1u<<20 | 2u<<29);
+   CHECK(pianousbhost::observePort(w,s,200));
+   v=pianousbhost::portView(w); CHECK(v.vbus==1 && v.role.role==Role::host);
++  CHECK(!samePoweredHost(s,200,0,0));       // UCSI ready before OTG supply acknowledgement
++  CHECK(samePoweredHost(s,200,11,11));
++  CHECK(!samePoweredHost(s,200,11,0));      // Supply withdrawn during gadget release
++  CHECK(!samePoweredHost(s,200,11,12));     // Rapid detach/reattach with new supply generation
++  CHECK(!samePoweredHost(s,15101,11,11));   // Expired UCSI snapshot
+   pianousbhost::ControllerLoan loan;
+   CHECK(loan.begin(200,60000,true)); loan.started();
+   CHECK(loan.end(60199,false,false,false,false)==pianousbhost::LoanEnd::none);
+   CHECK(loan.end(60200,false,false,false,false)==pianousbhost::LoanEnd::timeout);
+   put32(s.status,0); CHECK(pianousbhost::observePort(w,s,300));
++  CHECK(!samePoweredHost(s,300,11,11));     // Supply token cannot resurrect a detached port
+   v=pianousbhost::portView(w); CHECK(v.known && !v.connected && !v.orientationKnown);
+   put32(s.status,0x202d5804); s.ucsi_version=0x200; s.status_bytes=11;
+   w.gpioRead=false;

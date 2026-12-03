@@ -216,7 +216,8 @@ def usb_host():
         apply_usb_series(stage, host)
         pkg = stage / 'package'
         compile_driver('PianoUsbHost', [pkg / 'PianoUsbHost/PianoUsbHost.cpp'],
-                       [pkg / name for name in ('PianoUsbHost', 'PianoDwc3', 'PianoPower', 'include')] + [INCLUDE],
+                       [pkg / name for name in ('PianoUsbHost', 'PianoDwc3', 'PianoPower', 'include')] +
+                       [host, host.parent / 'hid', DRIVERS / 'soc/power', INCLUDE],
                        descriptor=host / 'PianoUsbHost.json')
         abi = stage / 'tooling/k27/xhci-abi.py'
         base = INPUTS / 'desktop_collection.bin'
@@ -255,7 +256,8 @@ def usb_driver():
         apply_usb_series(stage, DRIVERS / 'soc/usb/patches')
         usb = stage / 'package/PianoDwc3'
         compile_driver('PianoDwc3', [usb / 'PianoDwc3.cpp', usb / 'PianoUsbNet.cpp'],
-                       [usb, *(PACKAGE / d for d in ('PianoKeyboard', 'PianoBacklight', 'PianoBluetooth', 'PianoPower')),
+                       [usb, DRIVERS / 'soc/usb/hid',
+                        *(PACKAGE / d for d in ('PianoKeyboard', 'PianoBacklight', 'PianoBluetooth', 'PianoPower')),
                         INCLUDE, headers], ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'])
 
     usb_host()

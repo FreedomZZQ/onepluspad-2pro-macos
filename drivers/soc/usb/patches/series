@@ -4,3 +4,4 @@ usb-output-queue.patch
 usb-wedge-recovery.patch
 usb-host-repeater.patch
 repeater-readback.patch
+physical-hid.patch
