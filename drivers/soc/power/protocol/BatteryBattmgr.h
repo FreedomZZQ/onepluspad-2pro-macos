@@ -50,8 +50,16 @@ enum {
     PbmPropOplusFullPara = 48,      /* battery, OPLUS layout only: gauge full parameters (temperature region, FFC stage) */
     PbmPropOplusSetFull = 64,       /* battery, OPLUS layout only: the AP's full decision for the gauge */
     PbmPropUsbInputLimit = 5,       /* usb: input current limit, uA; 0 suspends the input, 0xffffffff lifts the host's limit */
+    PbmPropOplusOtgApEnable = 17,   /* usb, OPLUS layout only: USB_OPLUS_OTG_AP_ENABLE (qcom_battmgr.c@658c139dd) */
+    PbmPropOplusOtgSwitch = 18,     /* usb, OPLUS layout only: USB_OPLUS_OTG_SWITCH */
+    PbmPropOplusOtgVbusEnable = 24, /* usb, OPLUS layout only: USB_OPLUS_OTG_VBUS_ENABLE */
+    PbmPropOplusOtgBoostCurrent = 64, /* usb, OPLUS layout only: USB_OPLUS_OTG_BOOST_CURRENT, mA */
     PbmPropOplusRerunAicl = 67,     /* usb, OPLUS layout only: rerun input current limit detection, value 0 */
 };
+
+/* OPLUS USB OTG notification IDs (qcom_battmgr.c@658c139dd). */
+#define PBM_NOTIF_OPLUS_OTG_ENABLE 0x50u
+#define PBM_NOTIF_OPLUS_OTG_DISABLE 0x51u
 
 /* The fields a refresh reads, in order (at most 32: valid has a bit per field). */
 enum {

@@ -177,7 +177,10 @@ static int set_allowed(const PbmState *b, uint32_t opcode, uint32_t property)
     /* Vendor properties only with the OPLUS layout established by the probes: a wrong number could hit, for instance, the ship mode. */
     const int oplus = b->layout == PbmLayoutOplus && !b->layout_assumed;
     if (opcode == PBM_OP_USB_SET)
-        return property == PbmPropUsbInputLimit || (property == PbmPropOplusRerunAicl && oplus);
+        return property == PbmPropUsbInputLimit ||
+               (oplus && (property == PbmPropOplusRerunAicl || property == PbmPropOplusOtgApEnable ||
+                          property == PbmPropOplusOtgSwitch || property == PbmPropOplusOtgVbusEnable ||
+                          property == PbmPropOplusOtgBoostCurrent));
     if (opcode != PBM_OP_BATTERY_SET) return 0;
     if (property == PbmPropFloatVoltage || property == PbmPropChargeControlLimit) return 1;
     return oplus && (property == PbmPropOplusChargeEnable || property == PbmPropOplusSetPdo ||

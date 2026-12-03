@@ -364,6 +364,9 @@ Native battery and USB-C contract reporting
   publication pattern (PianoBattery.cpp) and the ChargeContract.h UCSI codec.
   pins/power.lock.toml records the digests of the two publisher files the
   build stages from that revision.
+  The Erhai USB OTG boost properties and attach/detach notifications follow
+  drivers/power/supply/qcom_battmgr.c in yzddmr6/linux-sm8750 at
+  658c139dd9f3f51acd019545febb65f7a7956be2 (pins/usb-host.lock.toml).
 
 Erhai panel backlight
   The software I2C transport, the NativeGopDisplay brightness notification and

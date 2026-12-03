@@ -8,6 +8,8 @@
 #include "PortEvents.h"
 #include "UsbcPan.h"
 #include "ChargeModel.h"
+#include "OtgPower.h"
+#include "ErhaiUsbSupply.h"
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSDictionary.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -33,6 +35,9 @@ struct Runtime {
 };
 static Runtime runtime;
 static bool portEvents;
+static bool otgEnabled;
+static bool otgStopping;
+static bool otgActive;
 static unsigned chargeLimit;
 static bool pdStop;
 static uint64_t asleep;            // s2idle time; the charge model runs on awake time
@@ -43,16 +48,27 @@ static IOLock *snapshotLock;
 static PianoUsbcObservation observation;
 static uint32_t observationGeneration;
 static uint32_t observationPD;
+static uint32_t observationEpoch;
+static uint64_t observedSupply;
 
-extern "C" void piano_usbc_observation(PianoUsbcObservation *out) {
+extern "C" uint64_t erhai_usb_supply_observation(PianoUsbcObservation *out) {
     IOLock *lock = __atomic_load_n(&snapshotLock, __ATOMIC_ACQUIRE);
     *out = {};
-    if (!lock) return;
+    if (!lock) return 0;
     uint32_t pd;
-    if (piano_qrtr_charger_pd(&pd) != pdUp) return;
+    if (piano_qrtr_charger_pd(&pd) != pdUp) return 0;
     IOLockLock(lock);
-    if (runtime.up && pd == observationPD) *out = observation;
+    uint64_t supply = 0;
+    if (runtime.up && runtime.epoch == observationEpoch && pd == observationPD) {
+        *out = observation;
+        if (!__atomic_load_n(&otgStopping, __ATOMIC_ACQUIRE)) supply = observedSupply;
+    }
     IOLockUnlock(lock);
+    return supply;
+}
+
+extern "C" void piano_usbc_observation(PianoUsbcObservation *out) {
+    (void)erhai_usb_supply_observation(out);
 }
 
 static uint64_t uptimeMs() {
@@ -66,9 +82,14 @@ static void signal() {
 }
 static void link(void *, int up) {
     IOLockLock(runtime.lock);
-    if (runtime.up != bool(up)) { runtime.up = up; ++runtime.epoch; }
+    if (runtime.up != bool(up)) { runtime.up = up; ++runtime.epoch; observedSupply = 0; }
     signal();
     IOLockUnlock(runtime.lock);
+}
+static uint32_t otgNotification(const uint8_t *data, uint32_t size) {
+    if (size != 16 || pbat_le32(data) != PBM_OWNER || pbat_le32(data + 4) != PBM_TYPE_NOTIFY ||
+        pbat_le32(data + 8) != PBM_OP_NOTIFY) return 0;
+    return pbat_le32(data + 12);
 }
 static void receive(void *, const uint8_t *bytes, uint32_t size) {
     if (!bytes || size < 12 || size > sizeof(Frame::bytes)) return;
@@ -77,10 +98,15 @@ static void receive(void *, const uint8_t *bytes, uint32_t size) {
         piano_qrtr_charger_pd(&generation) != pdUp) return;
     IOLockLock(runtime.lock);
     if (runtime.up && runtime.count < slots) {
+        // Withdraw host supply token immediately on OTG disable before the worker drains replies.
+        if (otgNotification(bytes, size) == PBM_NOTIF_OPLUS_OTG_DISABLE) observedSupply = 0;
         Frame &f = runtime.inbox[(runtime.head + runtime.count++) % slots];
         f.epoch = runtime.epoch; f.pd = generation; f.size = size;
         memcpy(f.bytes, bytes, size);
-    } else ++runtime.dropped;
+    } else {
+        ++runtime.dropped;
+        observedSupply = 0;
+    }
     signal();
     IOLockUnlock(runtime.lock);
 }
@@ -96,6 +122,7 @@ struct Session {
     PianoChargeContract contract;
     UsbcPanState port;
     ChargeModel model;
+    OtgPower otg;
 };
 static Session session;
 
@@ -105,18 +132,40 @@ static void flag(const char *key, bool value) {
 static void number(const char *key, uint64_t value, unsigned bits = 32) {
     runtime.service->setProperty(key, value, bits);
 }
+static void publishOtg() {
+    const OtgPower &o = session.otg;
+    flag("OTGDetectionArmed", o.switchEnabled);
+    flag("OTGRequested", o.requested);
+    flag("OTGSupplyOnAccepted", o.vbusOn);
+    flag("OTGOffRequired", o.mustTurnOff);
+    number("OTGNotifications", o.notifications);
+    number("OTGLastNotification", o.lastNotification);
+    number("OTGPendingAction", o.pending);
+    number("OTGLastAction", o.lastAction);
+    number("OTGLastResult", uint64_t(int64_t(o.lastResult)), 64);
+}
 static void clearMeasurements();
 static void connector(uint64_t now);
 static Facts facts(uint64_t now);
 static void reset(uint32_t epoch, uint32_t pd, bool ready) {
     ChargeModel model = session.model;
+    OtgPower otg = session.otg;
     // A new charger service generation cleared the firmware's own state; a
     // rebuilt channel only lost the replies in flight.
-    if (pd != session.pd) model.firmwareReset();
+    const bool firmwareRestarted = pd != session.pd;
+    if (firmwareRestarted) model.firmwareReset();
     else model.transportReset();
+    otg.reset(firmwareRestarted);
     bzero(&session, sizeof(session));
     session.model = model;
+    session.otg = otg;
+    session.otg.boostMa = ERHAI_OTG_BOOST_MA;
     relinkAt = 0;
+    IOLockLock(runtime.lock);
+    observedSupply = 0;
+    observation = {};
+    IOLockUnlock(runtime.lock);
+    if (otgEnabled) publishOtg();
     session.epoch = epoch; session.pd = pd; session.ready = ready;
     erhai_battery_init(&session.battery);
     piano_contract_init(&session.contract);
@@ -245,6 +294,10 @@ static void dispatch(const Frame &f, uint64_t now) {
         PbmState &b = session.battery;
         uint32_t responses = b.responses;
         int result = erhai_battery_receive(&b, f.bytes, f.size);
+        if (otgEnabled && result == PbmNotified && session.otg.notify(b.last_notification)) {
+            piano_contract_refresh(&c);
+            publishOtg();
+        }
         if (result == PbmEnabled) session.awaitingSubscription = false;
         if (!responses && b.responses) {
             flag("FirstScalarReply", true); number("FirstReplyUptimeMS", now, 64);
@@ -289,7 +342,7 @@ static Facts facts(uint64_t now) {
         for (unsigned i = 0; i < f.port.pdos; ++i) f.port.pdo[i] = c.source_pdo[i];
     }
     f.limit = __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED);
-    f.stop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED);
+    f.stop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED) || (otgEnabled && session.otg.pauseCharging());
     return f;
 }
 
@@ -353,6 +406,7 @@ static void charge(uint64_t now) {
         if (ours) m.ack(b.last_set_result, clock);
         s.decideAfter = b.cycles_done + (b.refresh_wanted ? 2 : 1);
     }
+    if (otgEnabled && (s.otg.mustTurnOff || s.otg.pending != OtgIdle)) return;
     if (m.levers.inFlight || b.queued || b.set_in_flight || s.readingPdos ||
         b.cycles_done == s.decided || b.cycles_done < s.decideAfter) return;
     s.decided = b.cycles_done;
@@ -420,13 +474,14 @@ static void pump(uint64_t now) {
         if (s.readingPdos) s.readingPdos = false;
         else if (pagani_bm_busy(&b)) pagani_bm_timeout(&b);
     }
+    if (otgEnabled && s.otg.complete(b)) publishOtg();
     if (b.cycles_done != s.completed) { s.completed = b.cycles_done; sample(now); }
     charge(now);
     /* If UCSI lacks GET_PDOS, read the board's source objects between two
      * agreeing connector-status replies. Keep the battery owner serialized. */
     bool verify = c.stage == PianoContractVerify && !c.wire && !c.in_flight && !(c.features & 16u);
     if (!verify) s.attemptedPdos = false;
-    if (verify && !s.attemptedPdos && !pagani_bm_busy(&b)) {
+    if (verify && !s.attemptedPdos && !pagani_bm_busy(&b) && !(otgEnabled && s.otg.mustTurnOff)) {
         pbat_put32(bytes, PBM_OWNER); pbat_put32(bytes+4, PBM_TYPE_REQUEST);
         pbat_put32(bytes+8, ERHAI_READ_PDOS); pbat_put32(bytes+12, 512);
         s.attemptedPdos = true;
@@ -438,7 +493,13 @@ static void pump(uint64_t now) {
         unsigned n = piano_contract_next(&c, now, bytes);
         if (n && piano_adsp_send(runtime.channel, bytes, n)) piano_contract_timeout(&c, now);
     }
-    if (!s.readingPdos && (!verify || s.attemptedPdos)) {
+    if (!s.readingPdos && (!verify || s.attemptedPdos || (otgEnabled && s.otg.mustTurnOff))) {
+        if (otgEnabled) {
+            const bool freshPort = piano_contract_status_fresh(&c, now);
+            const bool conflict = (freshPort && (!c.connected || c.sink)) || chargerOwnsVoltage(s.model);
+            const bool stopping = __atomic_load_n(&otgStopping, __ATOMIC_ACQUIRE);
+            if (s.otg.next(b, conflict, stopping)) publishOtg();
+        }
         unsigned n = pagani_bm_next(&b, bytes);
         if (n) {
             if (piano_adsp_send(runtime.channel, bytes, n)) pagani_bm_timeout(&b);
@@ -491,10 +552,21 @@ static void worker(void *, wait_result_t) {
         if (ready) pump(now);
         IOLockLock(runtime.lock);
         if (portEvents && runtime.epoch == session.epoch) {
-            observation = piano_usbc_observe(&session.contract, true, ready, now);
-            observation.generation = observationGeneration;
+            PianoUsbcObservation nextObs = piano_usbc_observe(&session.contract, true, ready, now);
+            nextObs.generation = observationGeneration;
+            // Preserve the last valid snapshot across an in-flight UCSI refresh until it expires.
+            const bool refreshing = !nextObs.valid && nextObs.ready && observation.valid &&
+                                    observationEpoch == session.epoch && observationPD == session.pd &&
+                                    nextObs.generation == observation.generation && nextObs.seq == observation.seq &&
+                                    now <= observation.expires_ms;
+            if (!refreshing) observation = nextObs;
             observationPD = session.pd;
+            observationEpoch = session.epoch;
+            const uint64_t supply = ready && otgEnabled ? session.otg.sourceToken(observationGeneration) : 0;
+            if (!supply || !runtime.count) observedSupply = supply;
         }
+        otgActive = ready && otgEnabled && session.otg.activeOrPending();
+        if (!otgActive) IOLockWakeup(runtime.lock, &otgActive, false);
         if (!runtime.count && !runtime.wake) {
             uint64_t deadline;
             unsigned delay = !ready ? 1000 : session.contract.stage != PianoContractIdle ? 100 : 1000;
@@ -537,6 +609,10 @@ static bool start(IOService *service) {
     uint32_t events = 1;
     PE_parse_boot_argn("erhai-port-events", &events, sizeof(events));
     portEvents = events != 0;
+    uint32_t enableOtg = 0, usbHost = 0;
+    PE_parse_boot_argn("erhai-usb-otg", &enableOtg, sizeof(enableOtg));
+    PE_parse_boot_argn("piano-usbhost", &usbHost, sizeof(usbHost));
+    otgEnabled = portEvents && enableOtg == 1 && usbHost == 4;
     PE_parse_boot_argn("erhai-charge-limit", &chargeLimit, sizeof(chargeLimit));
     if (!ChargeModel::validLimit(chargeLimit)) chargeLimit = 0;
     runtime.service = service;
@@ -568,6 +644,22 @@ public:
     void stop(IOService *provider) override {
         // The worker returns to 5 V and drops its sleep assertion on its next decision.
         __atomic_store_n(&erhaipower::pdStop, true, __ATOMIC_RELAXED);
+        __atomic_store_n(&erhaipower::otgStopping, true, __ATOMIC_RELEASE);
+        if (erhaipower::otgEnabled && erhaipower::runtime.lock) {
+            IOLockLock(erhaipower::runtime.lock);
+            erhaipower::observedSupply = 0;
+            erhaipower::signal();
+            // Wait up to BATTMGR_SET_TIMEOUT_MS (2500 ms, qcom_battmgr.c) + 500 ms for OTG shutoff.
+            const uint64_t end = erhaipower::uptimeMs() + 3000;
+            while (erhaipower::otgActive) {
+                const uint64_t now = erhaipower::uptimeMs();
+                if (now >= end) break;
+                uint64_t deadline;
+                clock_interval_to_deadline(uint32_t(end - now), kMillisecondScale, &deadline);
+                IOLockSleepDeadline(erhaipower::runtime.lock, &erhaipower::otgActive, deadline, THREAD_UNINT);
+            }
+            IOLockUnlock(erhaipower::runtime.lock);
+        }
         IOService::stop(provider);
     }
     IOReturn setProperties(OSObject *properties) override {

@@ -239,6 +239,8 @@ fixed_pd_mv = 9000
 fixed_pd_max_input_ua = 3000000
 glink_channel = "PMIC_RTR_ADSP_APPS"
 ucsi_connector = 1
+# VBUS boost current limit for a USB sink: linux-sm8750@658c139dd9f3, qcom_battmgr.c OTG_BOOST_CURRENT_MA.
+otg_boost_current_ma = 1250
 
 [thermal]
 # Linux sm8750-erhai.dts pmk8550_vadc channel@747 and channel@74c: the connector NTCs on PMIH0108
