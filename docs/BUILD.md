@@ -210,6 +210,22 @@ tools/build bluetooth --persistent-data --inputs /path/to/inputs --output /path/
 - **传感器、自动亮度与自动旋屏（`PianoSensors` + `PianoBacklight` + `PianoAuto`）**：启用 `piano-sensors=4 piano-backlight-auto=1 piano-rotate=3`。安装器和 `update` 会自动读取本机校准、生成私有 `erhai-sensors.pack` 并写入 `macos_esp` 的 `/EFI/DARWIN/erhai-sensors.pack`；手动生成用 `python3 drivers/soc/sensors/make-erhai-sensor-pack.py`（**切勿提交到公开仓**）。自动旋屏守护进程 `piano-rotated` 与 `ErhaiTouchHID` 四角度触控旋转默认随 `desktop` 构建；为已有持久 Data 单独生成旋屏安装包与信任缓存可执行 `tools/build rotate --persistent-data --inputs /path/to/inputs --output /path/to/build --trust-cache /path/to/current.trustcache` 并以 root 解包 `rotate/install.tar` 到 `/`。
 - **USB-C 主机角色与 Apple xHCI（`PianoUsbHost` + `PianoXhciHost`）**：启用 `piano-usb-handoff=1 piano-usb-smmu=2 piano-usbhost=4 piano-usbhost-handoff=6 piano-usbhost-a2=1`，通过 `ErhaiPower` 共享 UCSI 与端口事件在设备模式（NCM/HID）与主机模式（`AppleUSBXHCI` A2 子类）间切换。
 
+## USB 2 有线键鼠
+
+为 `tools/build desktop`、`tools/build bundle` 或带桌面 Data 种子的 `tools/build boot` 加上 `--usb-host-hid`，可启用实验性的原生 USB 2.0 Boot HID 主机配置（`erhai-usb2-hid=1 piano-usbhost-handoff=5`）。接入键鼠或 USB Hub 时由 `ErhaiPower` 驱动 OTG VBUS 并将输入路由到 `PianoDwc3` 的复合 HID 设备；拔出后回切至串口设备模式。该配置会关闭 USB 网络（`piano-usb-net=0`），且不依赖 `--development`。
+
+扩展坞接着平板时，可以单独插拔它的 USB 2 接收器。拔掉接收器后，驱动会释放它按住的键和鼠标按钮。这个行为已在 QEMU 的单个集线器和两级串联集线器上验证。C.28 真机测试时，两个接收器都是先插进扩展坞，再随坞接入平板。
+
+驱动支持的中断输入端点最大包长在低速模式下为 8 字节，在全速和高速模式下为 64 字节。即使实际键盘报告很短，驱动也会跳过声明包长超过这个限制的端点。
+
+支持 USB 2 Boot 协议键盘和相对定位鼠标，可以直连，也可以通过 USB 2 集线器接入。在运行 macOS 27.3 的 C.28 平板上，早期版本已实测两个接收器同时使用，打字、移动指针、点击和滚轮均正常。带坞重启也能进系统，其中一次需要重插扩展坞才能恢复输入。本次启动和热插拔改动已在电脑上验证。
+
+在 Linux 上可使用构建目录中的两个上游检出运行全部主机与 QEMU 测试（需要 Python 3.12+、C/C++ 编译器与 `qemu-system-x86_64`）：
+
+```bash
+python3 drivers/soc/usb/host/tests/native-hid.py /path/to/build/usb-host-upstream /path/to/build/driver-inputs/native
+```
+
 ## 背光标定
 
 Erhai 两颗 KTZ8868 使用随仓的 C.34 型号亮度表及同机原厂寄存器映射。构建自动生成匹配表，默认接入系统亮度调节和显示电源事件，无须从用户设备提取。表内 nits 为厂商标定，使用完整 2048 档范围；绝对出光亮度随面板而异。来源见 `drivers/board/erhai/backlight/vendor/` 各文件的 `.license` 和 [NOTICE](../NOTICE)。

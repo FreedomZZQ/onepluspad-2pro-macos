@@ -394,6 +394,9 @@ Native battery and USB-C contract reporting
   publication pattern (PianoBattery.cpp) and the ChargeContract.h UCSI codec.
   pins/power.lock.toml records the digests of the two publisher files the
   build stages from that revision.
+  The Erhai USB OTG boost properties and attach/detach notifications follow
+  drivers/power/supply/qcom_battmgr.c in yzddmr6/linux-sm8750 at
+  923afcd8b90b809a1a2925408b03434fe92df3ce.
 
 Erhai panel backlight
   The software I2C transport, the NativeGopDisplay brightness notification and
@@ -489,6 +492,19 @@ USB host controller and Type-C observations
   original PianoUsbHost/UPSTREAM and PianoXhciHost/UPSTREAM for credits.
   The power provider uses PortEvents, the PAN codec and UsbcObservation from
   the existing audio/power source at 3365412ecd7bfe63fd7a7c83e309a25c8bec6119.
+  The DWC3 xHCI 64-bit register write order, Supported Protocol capability
+  decoding and eUSB2 repeater readback follow
+  drivers/usb/{dwc3/host.c,host/xhci-mem.c,host/xhci.h} and
+  drivers/phy/qualcomm/phy-qcom-eusb2-repeater.c in yzddmr6/linux-sm8750 at
+  658c139dd9f3f51acd019545febb65f7a7956be2 (pins/usb-host.lock.toml).
+  The native USB 2.0 boot HID host and composite report routing follow the
+  xHCI 1.2, USB 2.0 and HID 1.11 specifications alongside
+  drivers/usb/{host/xhci*.c,core/hub.c} and drivers/hid/usbhid/hid-core.c in
+  the same Linux reference, and reuse PianoKeyboard's HID report descriptors.
+  Origin: https://github.com/FreedomZZQ/onepluspad-2pro-macos, 56a03671fe4037874bf467b4c92f7e5e20b95035
+  The USB 2 host and composite HID routing adapt “usb: add native USB 2 boot
+  HID host and composite input routing”, by frank, 2026-12-03, with OpenAI
+  Codex (GPT-6) and Gemini 4 Neon. BSD-2-Clause-Patent.
 
 SM8750 Iris video decoding
   Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 3365412ecd7bfe63fd7a7c83e309a25c8bec6119

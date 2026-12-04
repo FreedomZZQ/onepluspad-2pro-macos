@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+erhai-usb-host.patch
+erhai-usb-host-loan.patch
+session-lifecycle.patch
+nub-interrupt.patch
+host-role.patch
+xhci-dwc3-order.patch
+native-hid.patch

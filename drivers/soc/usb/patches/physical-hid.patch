@@ -1,0 +1,226 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 2438556c77c90c22c7b76e57eb8b40c44b35f1af
+--- a/package/PianoDwc3/PianoDwc3.cpp
++++ b/package/PianoDwc3/PianoDwc3.cpp
+@@ -44,6 +44,7 @@
+ #include <libkern/c++/OSIterator.h>
+ #include <libkern/libkern.h>
+ #include <kern/thread.h>
++#include <kern/thread_call.h>
+ #include <kern/clock.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/debug.h>
+@@ -63,6 +64,7 @@
+ #include "Dwc3Gadget.h"
+ #include "SmmuStream.h"
+ #include <Sm8750SmmuLock.h>
++#include "CompositeHid.h"
+ #include "HidInput.h"
+ #include "HidDescriptors.h"   // package/PianoKeyboard: the keyboard (+ consumer) and pointer report descriptors, shared
+ #include "UsbNet.h"           // the network function's macOS side (PianoUsbNet.cpp)
+@@ -135,6 +137,7 @@
+                       // as a timed-out endpoint command would mark it (USB-WEDGE.md; default 0, never in the daily arguments)
+ };
+ Args gArgs;
++bool gPhysicalHid;
+ 
+ uint32_t bootArg(const char *name, uint32_t fallback)
+ {
+@@ -166,6 +169,9 @@
+   gArgs.irq = bootArg("piano-usb-irq", 0);
+   gArgs.idle = bootArg("piano-usb-idle", 1);
+   gArgs.handoff = bootArg("piano-usb-handoff", 0);
++  gPhysicalHid = bootArg("erhai-usb2-hid", 0) == 1 && gArgs.handoff == 1 && gArgs.smmu == 2 &&
++                 bootArg("piano-usbhost", 0) == 4 && bootArg("piano-usbhost-handoff", 0) == 5 &&
++                 bootArg("erhai-port-events", 1) != 0;
+   if (!gArgs.idle) gArgs.irq = 0;   // the old loop is the old loop
+   char text[16] = {};
+   const bool given = PE_parse_boot_arg_str("piano-usb-cold", text, sizeof text);
+@@ -2503,7 +2509,12 @@
+ 
+   IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override
+   {
+-    *descriptor = IOBufferMemoryDescriptor::withBytes(hidShape(fKind).descriptor, hidShape(fKind).descriptorBytes, kIODirectionNone);
++    if (gPhysicalHid && fKind == 0) {
++      const auto &layout = erhaicomposite::layout.bytes;
++      *descriptor = IOBufferMemoryDescriptor::withBytes(layout, sizeof(layout), kIODirectionNone);
++    } else {
++      *descriptor = IOBufferMemoryDescriptor::withBytes(hidShape(fKind).descriptor, hidShape(fKind).descriptorBytes, kIODirectionNone);
++    }
+     return *descriptor ? kIOReturnSuccess : kIOReturnNoMemory;
+   }
+   OSString *newTransportString() const override { return OSString::withCString("USB"); }
+@@ -2525,11 +2536,12 @@
+ 
+ namespace {
+ IONotifier *gHidPublished;
+-
+-bool hidSend(uint8_t kind, const uint8_t *bytes, unsigned length)
++IOLock *gHidLock;
++
++IOReturn hidResultLocked(uint8_t kind, const uint8_t *bytes, unsigned length)
+ {
+   PianoUsbHID *hid = gHidDevice[kind];
+-  if (!hid) return false;
++  if (!hid) return kIOReturnNotAttached;
+   IOBufferMemoryDescriptor *report = IOBufferMemoryDescriptor::withBytes(bytes, length, kIODirectionNone);
+   const IOReturn rc = report ? hid->handleReport(report) : kIOReturnNoMemory;
+   OSSafeReleaseNULL(report);
+@@ -2538,7 +2550,50 @@
+     snprintf(line, sizeof line, "hid: %s handleReport %#x", kHidProducts[kind], rc);
+     noteLater(line);
+   }
++  return rc;
++}
++
++bool hidSend(uint8_t kind, const uint8_t *bytes, unsigned length)
++{
++  if (!gHidLock) return false;
++  IOLockLock(gHidLock);
++  const IOReturn rc = hidResultLocked(kind, bytes, length);
++  IOLockUnlock(gHidLock);
+   return rc == kIOReturnSuccess;
++}
++
++erhaicomposite::Routes<kIOReturnBadArgument, kIOReturnNoResources> physicalRoutes;
++
++IOReturn sendPhysicalReport(const uint8_t *bytes, unsigned length)
++{
++  return hidResultLocked(0, bytes, length);
++}
++
++// A gadget reset can sleep while macOS is still waiting for a key-up.
++// Schedule delivery on the HID side so handing back USB cannot hold a key.
++thread_call_t gReleaseCall;
++uint64_t gReleaseDeadline;
++
++void schedulePhysicalReleaseLocked()
++{
++  const unsigned interval = physicalRoutes.retryIntervalMs();
++  if (!interval) return;
++  uint64_t deadline;
++  clock_interval_to_deadline(interval, kMillisecondScale, &deadline);
++  // Other receivers may send reports while we wait. Keep the earliest retry.
++  if (!gReleaseDeadline || deadline < gReleaseDeadline) {
++    gReleaseDeadline = deadline;
++    thread_call_enter_delayed(gReleaseCall, deadline);
++  }
++}
++
++void retryPhysicalReleases(thread_call_param_t, thread_call_param_t)
++{
++  IOLockLock(gHidLock);
++  gReleaseDeadline = 0;
++  physicalRoutes.retryReleases(sendPhysicalReport);
++  schedulePhysicalReleaseLocked();
++  IOLockUnlock(gHidLock);
+ }
+ 
+ void hidReleaseAll()
+@@ -2667,7 +2722,10 @@
+ // Both devices under the PianoDwc3 service, as PianoInput and PianoKeyboard attach and start theirs.
+ bool publishHid(IOService *owner)
+ {
+-  for (uint8_t k = 0; k < 2; ++k) {
++  // Physical mice share report 7 on the composite keyboard device; keep the
++  // separate pointer device only when the development input port is active.
++  const unsigned count = gArgs.hid ? 2 : 1;
++  for (uint8_t k = 0; k < count; ++k) {
+     PianoUsbHID *hid = OSTypeAlloc(PianoUsbHID);
+     if (hid) hid->fKind = k;
+     if (!hid || !hid->init(nullptr)) {
+@@ -2687,10 +2745,14 @@
+       note("hid: %s: IOHIDDevice::start failed", kHidProducts[k]);
+       return false;
+     }
++    IOLockLock(gHidLock);
+     gHidDevice[k] = hid;
+-    note("hid: %s: vendor %#x product %#x, usage %#x/%#x, %u-byte descriptor (PianoKeyboard's), registry ID %#llx", kHidProducts[k],
+-         pianokeyboard::kVendorId, kHidProductId, hidShape(k).usagePage, hidShape(k).usage, hidShape(k).descriptorBytes,
+-         hid->getRegistryEntryID());
++    IOLockUnlock(gHidLock);
++    const bool composite = gPhysicalHid && k == 0;
++    const unsigned descBytes = composite ? unsigned(sizeof(erhaicomposite::layout.bytes)) : hidShape(k).descriptorBytes;
++    note("hid: %s: vendor %#x product %#x, usage %#x/%#x, %u-byte descriptor (%s), registry ID %#llx", kHidProducts[k],
++         pianokeyboard::kVendorId, kHidProductId, hidShape(k).usagePage, hidShape(k).usage, descBytes,
++         composite ? "composite" : "PianoKeyboard's", hid->getRegistryEntryID());
+   }
+   if (OSDictionary *matching = IOService::serviceMatching("IOHIDEventService")) {
+     gHidPublished = IOService::addMatchingNotification(gIOFirstPublishNotification, matching, hidEventServicePublished, nullptr, nullptr);
+@@ -2718,6 +2780,20 @@
+ IOReturn PianoDwc3::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
+                                          void *param4)
+ {
++  if (functionName && functionName->isEqualTo(erhaiphysicalhid::kFunctionName)) {
++    if (!gPhysicalHid || !gHidLock) return kIOReturnUnsupported;
++    const auto *request = static_cast<const erhaiphysicalhid::Request *>(param1);
++    if (!request) return kIOReturnBadArgument;
++    if (request->operation != erhaiphysicalhid::Remove &&
++        __atomic_load_n(&gHandoffState, __ATOMIC_ACQUIRE) != kHoReleased)
++      return kIOReturnNotPermitted;
++    IOLockLock(gHidLock);
++    const bool canPublish = request->operation != erhaiphysicalhid::Publish || gHidDevice[0];
++    const IOReturn rc = canPublish ? physicalRoutes.dispatch(*request, sendPhysicalReport) : kIOReturnNotAttached;
++    schedulePhysicalReleaseLocked();
++    IOLockUnlock(gHidLock);
++    return rc;
++  }
+   if (functionName && functionName->isEqualTo(kDomainFunction)) {
+     auto *info = static_cast<DomainInfo *>(param1);
+     if (!info || info->version != 1 || gArgs.smmu != 2) return kIOReturnUnsupported;
+@@ -2846,6 +2922,22 @@
+   else gNotes.buf = nullptr;   // notes stay synchronous
+   if (kernel_thread_start(monitorThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+   if (gArgs.shell && kernel_thread_start(shellThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
++  if (gPhysicalHid || gArgs.hid) {
++    gHidLock = IOLockAlloc();
++    if (!gHidLock) {
++      note("hid: no lock; input services disabled");
++      gPhysicalHid = false;
++      gArgs.hid = 0;
++    }
++  }
++  if (gPhysicalHid) {
++    gReleaseCall = thread_call_allocate_with_options(retryPhysicalReleases, nullptr, THREAD_CALL_PRIORITY_KERNEL,
++                                                     THREAD_CALL_OPTIONS_ONCE);
++    if (!gReleaseCall) {
++      note("hid: cannot schedule key and button releases");
++      gPhysicalHid = false;
++    }
++  }
+   // piano-usb-hid=1: the keyboard and the pointer (as PianoInput publishes its device: from start), their command thread, and so the
+   // third port. Without the rings or the thread the device keeps its two ports.
+   if (gArgs.hid) {
+@@ -2856,9 +2948,11 @@
+       gArgs.hid = 0;
+     } else {
+       thread_deallocate(thread);
+-      if (!publishHid(this)) note("hid: the devices are not there; the input port answers \"err hid\"");
+-      registerService();
+-    }
++    }
++  }
++  if (gPhysicalHid || gArgs.hid) {
++    if (!publishHid(this)) note("hid: input service unavailable");
++    registerService();
+   }
+   // piano-usb-net=1: the queues now (the USB thread uses them from its first enumeration), the Ethernet controller from a thread
+   // once IOBSD is up (PianoUsbNet.cpp), under this service, registered as for the HID devices. Without them the device keeps its
+@@ -2868,7 +2962,7 @@
+       note("net: no queues or thread: the network function is left out");
+       gArgs.net = 0;
+     } else {
+-      if (!gArgs.hid) registerService();   // the HID path registered it already
++      if (!gPhysicalHid && !gArgs.hid) registerService();   // the HID path registered it already
+       note("net: CDC-NCM network function requested (piano-usb-net=1): MAC %02x:%02x:%02x:%02x:%02x:%02x here, %02x:%02x:%02x:%02x:%02x:%02x "
+            "on the Mac", kNetDeviceMac[0], kNetDeviceMac[1], kNetDeviceMac[2], kNetDeviceMac[3], kNetDeviceMac[4], kNetDeviceMac[5],
+            kNetHostMac[0], kNetHostMac[1], kNetHostMac[2], kNetHostMac[3], kNetHostMac[4], kNetHostMac[5]);
+@@ -2877,7 +2971,7 @@
+   // piano-usb-handoff=1: registered so PianoUsbHost finds this service by class for its platform function (UsbHandoff.h).
+   if (gArgs.handoff) {
+     note("hand-off: piano-usb-handoff=1: PianoUsbHost may borrow the controller for host mode (released and reclaimed on its ask)");
+-    if (!gArgs.hid && !gArgs.net) registerService();   // the HID and network paths registered it already
++    if (!gPhysicalHid && !gArgs.hid && !gArgs.net) registerService();   // the HID and network paths registered it already
+   }
+   if (kernel_thread_start(usbThread, nullptr, &thread) != KERN_SUCCESS) { stage(-8, "USB thread"); return true; }
+   thread_deallocate(thread);

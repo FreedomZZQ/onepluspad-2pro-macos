@@ -210,6 +210,22 @@ Desktop builds enable four additional native subsystems by default (when `boot-a
 - **Sensors, auto-brightness, and auto-rotation (`PianoSensors` + `PianoBacklight` + `PianoAuto`)**: Enables `piano-sensors=4 piano-backlight-auto=1 piano-rotate=3`. The installer and `update` read this tablet's calibration, build the private `erhai-sensors.pack` and write it to `/EFI/DARWIN/erhai-sensors.pack` on `macos_esp`; to build it by hand, use `python3 drivers/soc/sensors/make-erhai-sensor-pack.py` (**never commit it to a public repository**). The `piano-rotated` LaunchAgent and `ErhaiTouchHID` 4-way touch rotation are bundled in `desktop` builds; for an existing persistent Data volume, run `tools/build rotate --persistent-data --inputs /path/to/inputs --output /path/to/build --trust-cache /path/to/current.trustcache` and unpack `rotate/install.tar` as root at `/`.
 - **USB-C host role and Apple xHCI (`PianoUsbHost` + `PianoXhciHost`)**: Enables `piano-usb-handoff=1 piano-usb-smmu=2 piano-usbhost=4 piano-usbhost-handoff=6 piano-usbhost-a2=1`, sharing UCSI/port notifications via `ErhaiPower` to switch cleanly between USB device mode (NCM/HID) and Apple xHCI host mode (`PianoXhciHost` A2 subclass).
 
+## USB 2 wired keyboard and mouse
+
+Add `--usb-host-hid` to `tools/build desktop`, `tools/build bundle`, or `tools/build boot` with a desktop Data seed to select the experimental native USB 2.0 boot HID host profile (`erhai-usb2-hid=1 piano-usbhost-handoff=5`). `ErhaiPower` drives OTG VBUS while `PianoUsbHost` polls attached keyboards and mice and routes reports into `PianoDwc3`'s composite `IOHIDDevice`; unplugging returns the controller to serial device mode. This profile disables USB networking (`piano-usb-net=0`) and works with or without `--development`.
+
+Receivers can be plugged into or removed from a connected USB 2 hub. When a receiver leaves, the driver releases its held keys and buttons. This was tested in QEMU with one hub and with two hubs in series. The C.28 hardware tests used receivers plugged into the dock before connecting it to the tablet.
+
+The host accepts interrupt input endpoints with a maximum packet size of 8 bytes at low speed and 64 bytes at full or high speed. It skips endpoints that advertise larger packets even when their keyboard reports are short.
+
+The supported devices are USB 2 boot keyboards and relative mice, directly attached or behind a USB 2 hub. On a C.28 tablet running macOS 27.3, the earlier build accepted typing, pointer movement, clicks and scrolling with both receivers in the dock. The same build also booted with the dock attached. On one restart input only returned after reconnecting the dock. The startup and hotplug changes in this revision have been tested in software.
+
+Run the host and QEMU verification suite on Linux using the two pinned checkouts from the build directory (requires Python 3.12+, C/C++ compilers, and `qemu-system-x86_64`):
+
+```bash
+python3 drivers/soc/usb/host/tests/native-hid.py /path/to/build/usb-host-upstream /path/to/build/driver-inputs/native
+```
+
 ## Backlight calibration
 
 The paired Erhai KTZ8868 controllers use the bundled C.34 model luminance table and matching factory register map. The build generates their mapping and enables system brightness and display power control without extracting files from the user's device. Nits are factory calibration values across all 2048 levels; absolute luminance varies between panels. The sources are in the `.license` files under `drivers/board/erhai/backlight/vendor/` and in [NOTICE](../NOTICE).

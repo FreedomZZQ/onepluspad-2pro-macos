@@ -176,13 +176,14 @@ def usb_version():
     state = hashlib.sha256(json.dumps(usb, sort_keys=True).encode())
     state.update((REPO / 'pins/usb-host.lock.toml').read_bytes())
     state.update((REPO / 'drivers/soc/power/UsbPort.h').read_bytes())
-    for path in sorted((REPO / 'drivers/soc/usb/host').iterdir()):
-        if path.suffix in ('.patch', '.json', '.py'):
-            state.update(path.name.encode() + path.read_bytes())
+    root = REPO / 'drivers/soc/usb'
+    sources = []
+    for directory in ('host', 'hid', 'patches'):
+        sources.extend(p for p in (root / directory).iterdir()
+                       if p.name == 'series' or p.suffix in ('.patch', '.json', '.py', '.h'))
+    for path in sorted(sources):
+        state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes())
     state.update(audio_tools()['compiler_inputs']())
-    for relative in ('drivers/soc/usb/patches/erhai-usb.patch', 'drivers/soc/usb/patches/usb-output-queue.patch',
-                     'drivers/soc/usb/patches/usb-wedge-recovery.patch', 'drivers/soc/usb/patches/usb-host-repeater.patch'):
-        state.update((REPO / relative).read_bytes())
     return state.hexdigest()
 
 
@@ -722,7 +723,7 @@ def volatile_data_mib(memory_map):
 
 
 def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_after=300, memory_map=None, development=False, root_image=None,
-              project=None):
+              project=None, usb_host_hid=False):
     directory = output / 'boot-inputs'
     directory.mkdir(exist_ok=True)
     for key in ('dtc', 'libfdt'):
@@ -776,7 +777,7 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         console = config['ramoops_base'] + config['console_offset']
         args = (f'sheng-smp=1 pstore-console={console:#x} pstore-console-size={config["console_size"]:#x} '
                 'vm_compression_limit=1572864 vm_compressor=2 '
-                'piano-usb=2 piano-usb-net=1 piano-usb-net-txflow=1 droidvm-timebase-hz=24000000 native-ufs-root=1 offline-apfs-load=1 '
+                f'piano-usb=2 piano-usb-net={int(not usb_host_hid)} piano-usb-net-txflow=1 droidvm-timebase-hz=24000000 native-ufs-root=1 offline-apfs-load=1 '
                 'rootauth=0 union-hide-lower=1 piano-gpu=2 piano-gpu-user-vm=1 '
                 'k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd,/usr/libexec/PerfPowerServices '
                 'panic_on_crash_disabled=1')
@@ -807,7 +808,11 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         # software reference on this tablet. piano-video-vt=1 at boot enables it (its sysctl and the decoder's 256 MiB
         # arena exist only then).
         args += ' piano-video=6 piano-video-vt=0 piano-sensors=4'
-        args += ' piano-usb-handoff=1 piano-usb-smmu=2 piano-usbhost=4 piano-usbhost-handoff=6 piano-usbhost-a2=1'
+        args += ' piano-usb-handoff=1 piano-usb-smmu=2 piano-usbhost=4'
+        if usb_host_hid:
+            args += ' piano-usbhost-handoff=5 piano-usbhost-irq=0 erhai-usb2-hid=1'
+        else:
+            args += ' piano-usbhost-handoff=6 piano-usbhost-a2=1'
     else:
         config = firmware_lock['erhai']
         console = config['ramoops_base'] + config['console_offset']
@@ -985,7 +990,7 @@ def data_capacity(layout):
     return lambda root: capacity(layout, root.stat().st_size)
 
 
-def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_files=None, dry_run=False, development=False):
+def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_files=None, dry_run=False, development=False, usb_host_hid=False):
     """Build everything tools/install takes for one layout. The desktop step reuses the products the
     output directory already holds; the steps after it take minutes and are always redone."""
     work = output / 'bundle-work'
@@ -1032,7 +1037,7 @@ def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_fil
     step(f'Desktop with Data sized for the {layout} layout; up-to-date products are reused',
          python, __file__, 'desktop', '--inputs', inputs, '--output', output, '--esp', '--persistent-data',
          '--reset-after', 0, '--layout', layout, '--memory-map', memory_map, *(['--recipe', recipe] if recipe else []),
-         *(['--development'] if development else []))
+         *(['--development'] if development else []), *(['--usb-host-hid'] if usb_host_hid else []))
     root = volumes / 'root.img'
     size = data_capacity(layout)(root) if root.is_file() else 'MIB'
     if dry_run and root.is_file():
@@ -1070,6 +1075,8 @@ def main():
     parser.add_argument('--inputs', type=Path, required=True, help='local Apple inputs and optional download cache')
     parser.add_argument('--reset-after', type=int, metavar='SECONDS',
                         help='reset after SECONDS (default: 300); 0 enables guarded continuous operation')
+    parser.add_argument('--usb-host-hid', action='store_true',
+                        help='select the experimental Erhai USB 2 boot keyboard and mouse host for a desktop image')
     parser.add_argument('--development', action='store_true', help='enable the unauthenticated USB root shell and remote HID input (boot, desktop, bundle): for a test device only')
     parser.add_argument('--esp', action='store_true', help='load the separate BOOT.BIN from the ESP at boot')
     parser.add_argument('--persistent-data', action='store_true', help='enable persistent APFS Data on the dedicated partition')
@@ -1094,6 +1101,9 @@ def main():
         args.reset_after = 300
     elif args.target not in ('boot', 'desktop') or not 0 <= args.reset_after <= 0xffffffff:
         parser.error('--reset-after requires boot or desktop and an unsigned 32-bit number of seconds')
+    if args.usb_host_hid and (args.target not in ('boot', 'desktop', 'bundle') or
+                              (args.target == 'boot' and not args.data_seed)):
+        parser.error('--usb-host-hid requires desktop, bundle, or boot with a desktop Data seed')
     if args.development and args.target not in ('boot', 'desktop', 'bundle'):
         parser.error('--development requires boot, desktop or bundle')
     if args.esp and args.target not in ('boot', 'desktop'):
@@ -1124,7 +1134,7 @@ def main():
         parser.error('Collect /sys/firmware/fdt on the target and run tools/erhai-memory.py --fdt TARGET.dtb --output ' + str(memory_map))
     if args.target == 'bundle':
         bundle(output, inputs, args.layout, memory_map.resolve(), args.serial, args.recipe and args.recipe.resolve(),
-               args.esp_files and args.esp_files.resolve(), args.dry_run, args.development)
+               args.esp_files and args.esp_files.resolve(), args.dry_run, args.development, args.usb_host_hid)
         return
     kernel = output / 'builder/out/k27/kernel.macho'
     if args.target == 'kernel-update':
@@ -1196,7 +1206,8 @@ def main():
         module = runpy.run_path(str(REPO / 'tools/build-support/desktop.py'))
         work = module['build'](output, inputs, args.recipe, data_size)
         run(sys.executable, __file__, 'boot', '--inputs', inputs, '--output', output, *mode,
-            *(['--esp'] if args.esp else []), *(['--development'] if args.development else []), '--reset-after', args.reset_after,
+            *(['--esp'] if args.esp else []), *(['--development'] if args.development else []),
+            *(['--usb-host-hid'] if args.usb_host_hid else []), '--reset-after', args.reset_after,
             '--memory-map', memory_map, '--data-seed', work / 'scratch-data.img', '--trust-cache', work / 'graphics.trustcache',
             '--project-image', work / 'scratch-project.img')
         return
@@ -1263,7 +1274,7 @@ def main():
             run(sys.executable, __file__, 'collection', '--output', output, '--inputs', inputs, *mode)
         firmware(output, inputs, args.esp, memory_map=memory_map)
         pack_boot(output, inputs, args.data_seed, args.trust_cache, args.persistent_data, args.esp, args.reset_after, memory_map, args.development, args.root_image,
-                  args.project_image)
+                  args.project_image, args.usb_host_hid)
         return
     if args.target == 'kernel' and kernel.is_file():
         print(kernel)
