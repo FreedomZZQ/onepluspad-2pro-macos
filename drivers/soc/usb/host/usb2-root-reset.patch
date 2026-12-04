@@ -1,0 +1,564 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Applies to lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a7c83e309a25c8bec6119 after host-role.patch.
+--- a/package/PianoUsbHost/UsbHostSurvey.h
++++ b/package/PianoUsbHost/UsbHostSurvey.h
+@@ -48,24 +48,30 @@
+ };
+ inline bool gdscOn(uint32_t v) { return (v & pianohw::kGdscPwrOn) != 0; }
+ inline bool branchOn(uint32_t v) { return (v & pianohw::kCbcrClkOff) == 0; }
+-template <class Load> Clocks surveyClocks(Load &&load)
++// PianoDwc3's register interface needs its power domain and three clocks.
++template <class Load> Clocks surveyCoreClocks(Load &&load)
+ {
+   using namespace pianohw;
+   Clocks c;
+   c.usb30Gdsc = load(kGcc + kGccUsb30Gdsc);
+   c.master = load(kGcc + kGccUsb30Master);
+-  c.sleep = load(kGcc + kGccUsb30Sleep);
+-  c.mockUtmi = load(kGcc + kGccUsb30MockUtmi);
+   c.cfgNoc = load(kGcc + kGccCfgNocUsb3Axi);
+   c.aggre = load(kGcc + kGccAggreUsb3Axi);
++  c.coreOn = gdscOn(c.usb30Gdsc) && branchOn(c.master) && branchOn(c.cfgNoc) && branchOn(c.aggre);
++  return c;
++}
++template <class Load> Clocks surveyClocks(Load &&load)
++{
++  using namespace pianohw;
++  Clocks c = surveyCoreClocks(load);
++  c.sleep = load(kGcc + kGccUsb30Sleep);
++  c.mockUtmi = load(kGcc + kGccUsb30MockUtmi);
+   c.phyGdsc = load(kGcc + kGccUsb3PhyGdsc);
+   c.aux = load(kGcc + kGccUsb3PhyAux);
+   c.comAux = load(kGcc + kGccUsb3PhyComAux);
+   c.pipe = load(kGcc + kGccUsb3PhyPipe);
+   c.clkrefUsb2 = load(kTcsrUsb2ClkRef);
+   c.clkrefUsb3 = load(kTcsrUsb3ClkRef);
+-  // PianoDwc3's rule for its own probe (clocksOn()): the power domain and the three clocks of the register interface.
+-  c.coreOn = gdscOn(c.usb30Gdsc) && branchOn(c.master) && branchOn(c.cfgNoc) && branchOn(c.aggre);
+   c.phyOn = gdscOn(c.phyGdsc) && branchOn(c.aux) && branchOn(c.comAux);
+   return c;
+ }
+--- a/package/PianoUsbHost/XhciHost.h
++++ b/package/PianoUsbHost/XhciHost.h
+@@ -9,6 +9,8 @@
+ // The Hal (the kext's KernelHal, the tests' model):
+ //   uint32_t rd(uint64_t pa); void wr(uint64_t pa, uint32_t v)   32-bit MMIO; the kernel's wr is followed by a dsb
+ //   void delayUs(uint32_t us); void sleepMs(uint32_t ms)
++//   uint64_t uptimeMs()    monotonic time for port and session deadlines
++//   bool coreClocked()     the power domain and clocks for xHCI registers
+ //   bool glueClocked()     the USB30 GDSC and its four branch clocks (master, sleep, cfg_noc AXI, aggre AXI) re-read, all on: the
+ //                          gate of every QSCRATCH store (Ubuntu's K:7dffd78b342d: a VBUS-override store with the glue clocks off
+ //                          reset the SoC) and of the whole switch
+@@ -16,7 +18,7 @@
+ //   void memBarrier()      TRB stores visible to the controller before a doorbell (dsb st); a cycle bit read before the rest (dmb)
+ //   uint64_t dmaBus()      the region's bus address (physical: stream 0x40 bypasses the SMMU, or translates through an identity map)
+ //
+-// Rules this file keeps (and the tests check): nothing is stored unless glueClocked() read true first; a QSCRATCH store only right
++// Rules this file keeps (and the tests check): switching roles starts with glueClocked(); a QSCRATCH store only right
+ // after glueClocked() read true again; no xHCI register is stored before GCTL.PRTCAPDIR reads host; HCRST only while halted; every
+ // 64-bit register (DCBAAP, CRCR, ERSTBA, ERDP) high half first (Linux's write-64-hi-lo-quirk for every DWC3 host); a PORTSC store
+ // never carries PED (write-1-to-clear: it would disable the port) and clears only the change bits it means to; the rings stay inside
+@@ -570,7 +572,7 @@
+   else n.ok = true;
+   return n;
+ }
+-// Events that came in later (port status changes), drained and acknowledged; returns how many, bits of the ports in *ports.
++// Return the number of events read from the ring and the affected ports in *ports.
+ template <class Hal> unsigned drainEvents(Hal &h, const Xhci &x, Rings &r, uint32_t *ports)
+ {
+   unsigned count = 0;
+@@ -615,44 +617,192 @@
+   for (unsigned i = 1; i <= p.count; ++i) p.after[i - 1] = h.rd(portscAt(x, i));
+   return p;
+ }
+-// Acknowledge (clear) the change bits a PORTSC read shows, nothing else.
+-template <class Hal> void portAck(Hal &h, const Xhci &x, unsigned port, uint32_t portsc)
+-{
+-  if (portsc & kPortChangeBits) h.wr(portscAt(x, port), portNeutral(portsc) | (portsc & kPortChangeBits));
+-}
+ struct PortResetResult {
+-  bool ok = false;
++  bool ok = false, clockLost = false;
+   const char *why = "";
+   uint32_t before = 0, after = 0, waitedMs = 0;
+ };
+-// A USB 2 port's reset (PR; the reset change within timeoutMs: 50 ms nominal), then enabled and its speed. USB 3 ports reset
+-// themselves on connection (warm reset is not this test's).
+-template <class Hal> PortResetResult portReset(Hal &h, const Xhci &x, unsigned port, uint32_t timeoutMs = 500)
+-{
++// An acknowledgement can also clear a newer connect or overload change.
++// Compare port state across polls so that a recovered port still gets reset.
++inline bool usb2ResetRequested(uint32_t status, uint32_t previous)
++{
++  constexpr uint32_t state = kPortPp | kPortCcs | kPortOca;
++  if ((status & state) != (kPortPp | kPortCcs)) return false;
++  // A reset already in flight can enable a replacement before we poll it.
++  if (status & kPortCsc) return true;
++  return !(status & kPortPed) && ((status & kPortOcc) || ((status ^ previous) & (state | kPortPed)));
++}
++// A normal connected session has no deadline. A diagnostic loan has to
++// give the controller back even when no other port event arrives.
++inline unsigned hostWaitMs(unsigned requested, uint64_t deadline, uint64_t now)
++{
++  if (!deadline) return requested;
++  const uint64_t left = deadline > now ? deadline - now : 0;
++  return left < requested ? unsigned(left) : requested;
++}
++// A port report can log or sleep between reading a change and acknowledging
++// it. Check the clock and the loan at the register access, on both paths.
++template <class Hal> struct PortMonitor {
++  Hal &h;
++  const Xhci &x;
++  bool &clockLost;
++  uint64_t deadline;
++
++  bool available(unsigned neededMs = 0) {
++    if (!h.coreClocked()) clockLost = true;
++    if (!deadline || clockLost) return !clockLost;
++    const uint64_t now = h.uptimeMs();
++    return now < deadline && neededMs < deadline - now;
++  }
++  bool read(unsigned port, uint32_t &status) {
++    if (!available()) return false;
++    status = h.rd(portscAt(x, port));
++    return true;
++  }
++  bool wr(uint64_t reg, uint32_t value, unsigned neededMs = 0) {
++    if (!available(neededMs)) return false;
++    h.wr(reg, value);
++    return true;
++  }
++  void ack(unsigned port, uint32_t changes) {
++    changes &= kPortChangeBits;
++    uint32_t current;
++    if (!changes || !read(port, current)) return;
++    // An over-current trip may have switched off port power since the
++    // notification. Preserve the current control bits when acknowledging it.
++    if (current & changes) wr(portscAt(x, port), portNeutral(current) | (current & changes));
++  }
++  uint32_t memRd(uint32_t offset) { return h.memRd(offset); }
++  void memBarrier() { h.memBarrier(); }
++};
++// USB 2.0 §7.1.7.3 and Table 7-14 (connect-to-reset and reset recovery). The sample interval,
++// debounce bound and ordinary reset recovery follow drivers/usb/core/hub.c
++// in linux-sm8750 at 658c139dd9f3f51acd019545febb65f7a7956be2.
++constexpr unsigned kPortResetTimeoutMs = 500; // UniXNU XhciHost.h portReset() completion timeout.
++template <class Hal> PortResetResult portReset(Hal &h, const Xhci &x, unsigned port,
++                                              uint32_t timeoutMs = kPortResetTimeoutMs, uint64_t deadline = 0)
++{
++  constexpr unsigned sampleMs = 25, stableMs = 100, debounceLimitMs = 2000; // Linux hub_port_debounce().
++  constexpr unsigned resetPollMs = 10, recoveryMs = 50; // UniXNU portReset() poll and Linux hub_port_reset() recovery.
++  constexpr unsigned rootSignalMs = 50; // USB 2.0 §7.1.7.5, minimum root reset signaling time (TDRSTR).
+   PortResetResult r;
+-  r.before = h.rd(portscAt(x, port));
++  if (!port || port > x.maxPorts || portMajor(x, port) != 2) {
++    r.why = "not a USB 2 port";
++    return r;
++  }
++  const uint64_t reg = portscAt(x, port);
++  const uint64_t start = h.uptimeMs();
++  PortMonitor<Hal> io{h, x, r.clockLost, deadline};
++  const auto elapsedMs = [&]() {
++    const uint64_t elapsed = h.uptimeMs() - start;
++    return elapsed > UINT32_MAX ? UINT32_MAX : uint32_t(elapsed);
++  };
++  const auto readPort = [&]() {
++    const bool sampled = io.read(port, r.after);
++    r.waitedMs = elapsedMs();
++    if (!sampled) {
++      r.why = r.clockLost ? "USB clocks are off" : "host session expired";
++      return false;
++    }
++    if ((r.after & (kPortPp | kPortOca)) != kPortPp) {
++      r.why = "port power unavailable";
++      return false;
++    }
++    return true;
++  };
++  const auto sleepFor = [&](unsigned ms) {
++    ms = hostWaitMs(ms, deadline, h.uptimeMs());
++    if (ms) h.sleepMs(ms);
++    return ms;
++  };
++  const bool available = readPort();
++  r.before = r.after;
++  if (!available) return r;
+   if (!(r.before & kPortCcs)) {
+     r.why = "nothing connected";
+     return r;
+   }
+-  if (portMajor(x, port) != 2) {
+-    r.why = "not a USB 2 port";
++  unsigned stableFor = 0;
++  for (;;) {
++    const uint32_t previous = r.after;
++    if (previous & (kPortPr | kPortWpr)) {
++      r.why = "port is already resetting";
++      return r;
++    }
++    // OCC records a change, while OCA above reports the current overload.
++    // After it clears, allow the same 100 ms cooldown as Linux port_event().
++    const uint32_t changed = previous & (kPortCsc | kPortOcc);
++    if (changed) {
++      io.ack(port, changed);
++      // Clearing the latch can also clear a second change since the read.
++      // Only time after the clear counts toward a stable connection.
++      r.waitedMs = elapsedMs();
++      stableFor = 0;
++    }
++    if (r.waitedMs <= debounceLimitMs && stableFor >= stableMs) {
++      // The last sample may have sat on the stack while another device was
++      // plugged in. Read the latch again before acting on that sample.
++      if (!readPort()) return r;
++      if ((r.after & (kPortCsc | kPortOcc | kPortPr | kPortWpr)) || ((previous ^ r.after) & kPortCcs)) {
++        stableFor = 0;
++        continue;
++      }
++      if (r.waitedMs <= debounceLimitMs) break;
++    }
++    if (r.waitedMs >= debounceLimitMs) {
++      r.why = "connection did not settle";
++      return r;
++    }
++    const unsigned left = debounceLimitMs - r.waitedMs;
++    // Count completed waits between samples, as hub_port_debounce() does.
++    // A late wake or a slow read cannot make the connection settle early.
++    const unsigned waited = sleepFor(left < sampleMs ? left : sampleMs);
++    if (!readPort()) return r;
++    if ((previous ^ r.after) & kPortCcs)
++      stableFor = 0;
++    else
++      stableFor += waited;
++  }
++  if (!(r.after & kPortCcs)) {
++    r.why = "disconnected before reset";
+     return r;
+   }
+-  h.wr(portscAt(x, port), portNeutral(r.before) | kPortPr);
++  // Clear old completion when starting reset. Only start if the loan can
++  // cover signaling, device recovery and the final status read.
++  if (!io.wr(reg, portNeutral(r.after) | (r.after & kPortPrc) | kPortPr, rootSignalMs + recoveryMs)) {
++    r.waitedMs = elapsedMs();
++    r.why = r.clockLost ? "USB clocks are off" : "not enough time left to reset the port";
++    return r;
++  }
++  const uint64_t resetStart = h.uptimeMs();
++  if (!readPort()) return r;
+   for (;;) {
+-    r.after = h.rd(portscAt(x, port));
+-    if ((r.after & kPortPrc) && !(r.after & kPortPr)) break;
+-    if (r.waitedMs >= timeoutMs) {
++    if ((r.after & (kPortCcs | kPortCsc | kPortOcc)) != kPortCcs) {
++      r.why = "connection changed during reset";
++      return r;
++    }
++    const uint64_t elapsed = h.uptimeMs() - resetStart;
++    if (elapsed <= timeoutMs && (r.after & kPortPrc) && !(r.after & kPortPr)) break;
++    if (elapsed >= timeoutMs) {
+       r.why = "no port reset change within the timeout";
+       return r;
+     }
+-    h.sleepMs(10);
+-    r.waitedMs += 10;
++    const unsigned left = timeoutMs - unsigned(elapsed);
++    sleepFor(left < resetPollMs ? left : resetPollMs);
++    if (!readPort()) return r;
++  }
++  io.ack(port, kPortPrc);
++  if (r.after & kPortPed) {
++    // hub_port_reset allows 40 ms beyond the USB minimum of 10 ms before
++    // the next request to a device with no known timing quirks.
++    sleepFor(recoveryMs);
++    if (!readPort()) return r;
++    if ((r.after & (kPortCcs | kPortPed | kPortCsc | kPortOcc | kPortPr)) == (kPortCcs | kPortPed)) {
++      r.ok = true;
++      return r;
++    }
+   }
+-  portAck(h, x, port, r.after);
+-  if (!(r.after & kPortPed)) r.why = "the port is not enabled after the reset";
+-  else r.ok = true;
++  r.why = "the original connection is not enabled after reset";
+   return r;
+ }
+ 
+--- a/package/PianoUsbHost/PianoUsbHost.cpp
++++ b/package/PianoUsbHost/PianoUsbHost.cpp
+@@ -532,12 +532,13 @@
+   void wr(uint64_t pa, uint32_t v) { store(pa, v); }
+   void delayUs(uint32_t us) { IODelay(us); }
+   void sleepMs(uint32_t ms) { IOSleep(ms); }
++  uint64_t uptimeMs() const { return nowMs(); }
++  bool coreClocked() { return surveyCoreClocks(load).coreOn; }
+   // The USB30 GDSC and the four branch clocks of the core and its glue, re-read now (the QSCRATCH store gate, K:7dffd78b342d).
+   bool glueClocked()
+   {
+     using namespace pianohw;
+-    return gdscOn(load(kGcc + kGccUsb30Gdsc)) && branchOn(load(kGcc + kGccUsb30Master)) && branchOn(load(kGcc + kGccUsb30Sleep)) &&
+-           branchOn(load(kGcc + kGccCfgNocUsb3Axi)) && branchOn(load(kGcc + kGccAggreUsb3Axi));
++    return coreClocked() && branchOn(load(kGcc + kGccUsb30Sleep));
+   }
+   uint32_t memRd(uint32_t off) { return off + 4 <= gDma.bytes ? rd32(uintptr_t(gDma.va) + off) : 0; }
+   void memWr(uint32_t off, uint32_t v)
+@@ -646,6 +647,16 @@
+   Xhci x;
+   Rings rings;
+   bool running = false, noopOk = false;
++  bool clockLost = false;
++  uint32_t last[16] = {};
++
++  PortMonitor<decltype(gHal)> monitor(uint64_t deadline) { return {gHal, x, clockLost, deadline}; }
++  bool canPoll(uint64_t deadline) { return monitor(deadline).available(); }
++  PortResetResult resetPort(unsigned port, uint64_t deadline) {
++    const auto result = portReset(gHal, x, port, kPortResetTimeoutMs, deadline);
++    clockLost |= result.clockLost;
++    return result;
++  }
+ };
+ 
+ // Our own xHCI probe up to a running controller and the No-Op command (stages 11..17). False: stopped at a stage (logged).
+@@ -748,62 +759,71 @@
+   stage(18, "root ports: connection (and, with piano-usbhost-reset=1, a USB 2 port reset)");
+   size_t used = 0;
+   summaryOut[0] = 0;
++  auto io = pr.monitor(gHostDeadline);
+   const unsigned count = pr.x.maxPorts < 16 ? pr.x.maxPorts : 16;
+   for (unsigned i = 1; i <= count; ++i) {
+-    const uint32_t v = gHal.rd(portscAt(pr.x, i));
++    uint32_t v;
++    if (!io.read(i, v)) return;
+     portLine(pr.x, i, v, "");
+     const char *state = (v & kPortCcs) ? "connected" : "-";
+     if ((v & kPortCcs) && gArgs.reset && portMajor(pr.x, i) == 2) {
+-      const PortResetResult r = portReset(gHal, pr.x, i);
++      const PortResetResult r = pr.resetPort(i, gHostDeadline);
+       note("port %u: reset: PORTSC %08x -> %08x in %u ms: %s%s%s", i, r.before, r.after, r.waitedMs, r.ok ? "enabled, " : r.why,
+            r.ok ? speedName(portSpeed(r.after)) : "", r.ok ? " speed" : "");
+       state = r.ok ? speedName(portSpeed(r.after)) : "reset failed";
++      v = r.after;
+     } else {
+-      portAck(gHal, pr.x, i, v);
++      io.ack(i, v);
+     }
++    pr.last[i - 1] = v & ~kPortChangeBits;
+     if (used < size) used += size_t(snprintf(summaryOut + used, size - used, "%s%u:%s", i > 1 ? " " : "", i, state));
+   }
+   uint32_t ports = 0;
+-  const unsigned events = drainEvents(gHal, pr.x, pr.rings, &ports);
+-  if (events) note("events: %u more (port status changes for ports %#x), acknowledged", events, ports);
++  const unsigned events = io.available() ? drainEvents(io, pr.x, pr.rings, &ports) : 0;
++  if (events) note("events: read %u more (port status changes for ports %#x)", events, ports);
+ }
+ 
+ // The host session's watch: PORTSC re-read every period, a line per change; events drained.
+ void portWatch(Probe &pr, uint32_t seconds)
+ {
+   if (!seconds) return;
++  const uint64_t start = nowMs(), end = gHostDeadline ? gHostDeadline : start + uint64_t(seconds) * 1000;
++  auto io = pr.monitor(end);
++  if (!io.available()) return;
+   stage(19, "port watch (plug and unplug now)");
+   const unsigned count = pr.x.maxPorts < 16 ? pr.x.maxPorts : 16;
+-  uint32_t last[16] = {};
+-  for (unsigned i = 1; i <= count; ++i) last[i - 1] = gHal.rd(portscAt(pr.x, i)) & ~kPortChangeBits;
+-  const uint64_t start = nowMs(), end = gHostDeadline ? gHostDeadline : start + uint64_t(seconds) * 1000;
+   unsigned changes = 0;
+   while (nowMs() < end) {
+-    IOSleep(gArgs.period);
++    const unsigned delay = hostWaitMs(gArgs.period, end, nowMs());
++    if (delay) IOSleep(delay);
++    if (!io.available()) break;
+     uint32_t ports = 0;
+-    drainEvents(gHal, pr.x, pr.rings, &ports);
++    drainEvents(io, pr.x, pr.rings, &ports);
+     for (unsigned i = 1; i <= count; ++i) {
+-      const uint32_t v = gHal.rd(portscAt(pr.x, i));
+-      if ((v & ~kPortChangeBits) == last[i - 1] && !(v & kPortChangeBits)) continue;
++      uint32_t v;
++      if (!io.read(i, v)) return;
++      const uint32_t previous = pr.last[i - 1];
++      if ((v & ~kPortChangeBits) == previous && !(v & kPortChangeBits)) continue;
+       const uint64_t at = nowMs() - start;
+       char what[32];
+       snprintf(what, sizeof what, "+%llu.%01llu s:", (unsigned long long)(at / 1000), (unsigned long long)(at % 1000 / 100));
+-      if ((v & ~kPortChangeBits) != last[i - 1]) {
++      if ((v & ~kPortChangeBits) != previous) {
+         ++changes;
+         portLine(pr.x, i, v, what);
+       }
+-      last[i - 1] = v & ~kPortChangeBits;
+-      if ((v & kPortCcs) && !(v & kPortPed) && (v & kPortCsc) && gArgs.reset && portMajor(pr.x, i) == 2) {
+-        const PortResetResult r = portReset(gHal, pr.x, i);
++      pr.last[i - 1] = v & ~kPortChangeBits;
++      if (gArgs.reset && portMajor(pr.x, i) == 2 && usb2ResetRequested(v, previous)) {
++        const PortResetResult r = pr.resetPort(i, end);
+         note("port %u: reset: PORTSC %08x -> %08x in %u ms: %s%s", i, r.before, r.after, r.waitedMs, r.ok ? "enabled, " : r.why,
+              r.ok ? speedName(portSpeed(r.after)) : "");
+-        last[i - 1] = gHal.rd(portscAt(pr.x, i)) & ~kPortChangeBits;
++        pr.last[i - 1] = r.after & ~kPortChangeBits;
++        if (!io.available()) return;
+       } else {
+-        portAck(gHal, pr.x, i, v);
++        io.ack(i, v);
+       }
+     }
+   }
+-  note("port watch done: %u changes in %u s; USBSTS %08x", changes, seconds, gHal.rd(xhciAt(pr.x).op + kOpUsbSts));
++  note("port watch done: %u changes", changes);
+ }
+ 
+ // The end of a host session: the controller halted and reset (it forgets the rings); with piano-usbhost-back, device mode.
+@@ -812,6 +832,16 @@
+   // A failed RUN acknowledgement can still leave RS=1. Stop every probed
+   // controller, including partial starts, before changing role.
+   if (pr && pr->x.sane) {
++    if (!gHal.coreClocked()) {
++      stage(-20, "xHCI clocks unavailable: stop unconfirmed");
++      return false;
++    }
++    // After the core clocks return, check that the register window still
++    // belongs to the host before using it to stop the controller.
++    if (pr->clockLost && prtcap(gHal.rd(pianohw::kDwc3 + kGctl)) != kPrtcapHost) {
++      stage(-20, "xHCI host role unavailable: stop unconfirmed");
++      return false;
++    }
+     const StopResult st = xhciStop(gHal, pr->x);
+     note("xHCI stop: halted and reset: USBSTS %08x: %s", st.usbsts, st.ok ? "ok" : st.why);
+     if (!st.ok) { stage(-20, "xHCI stop unconfirmed: device reclaim forbidden"); return false; }
+@@ -1398,10 +1428,10 @@
+       portsReport(pr, ports, sizeof ports);
+       portWatch(pr, session);
+     }
+-    hostEnd(&pr, sw, gArgs.back != 0);
++    const bool stopped = hostEnd(&pr, sw, gArgs.back != 0);
+     snprintf(line, size, "switch ok | No-Op %s | ports %s | smmu %s | dma %s | %s", ok ? "PASS" : pr.running ? "FAIL" : "not reached",
+              ports, gArgs.smmu == 2 ? "identity" : gArgs.smmu ? "bypass" : "untouched", !gDma.va ? "none" : gDma.below4g ? "<4G" : ">4G",
+-             gArgs.back ? "back to device" : "host kept");
++             !stopped ? "controller held" : gArgs.back ? "back to device" : "host kept");
+     return;
+   }
+   const Xhci x = readCaps(gHal);
+@@ -1576,7 +1606,6 @@
+   Xhci x;
+   AppleWatch apple;
+   uint64_t nextPoll = 0, start = 0;
+-  uint32_t last[16] = {};
+   unsigned changes = 0, sessions = 0;
+ };
+ LiveHost gLive;
+@@ -1667,10 +1696,13 @@
+     }
+     char ports[96];
+     portsReport(h.pr, ports, sizeof ports);
++    if (!h.pr.canPoll(gHostDeadline)) {
++      loanFailure(h.pr.clockLost ? "xhci-clocks" : "loan-deadline");
++      gReturnSafe = hostEnd(&h.pr, h.sw, true);
++      return false;
++    }
+     note("hand-off: host ports %s", ports);
+     h.x = h.pr.x;
+-    const unsigned count = h.x.maxPorts < 16 ? h.x.maxPorts : 16;
+-    for (unsigned i = 1; i <= count; ++i) h.last[i - 1] = gHal.rd(portscAt(h.x, i)) & ~kPortChangeBits;
+   }
+   h.active = true;
+   gLoan.started();
+@@ -1689,27 +1721,32 @@
+     appleTick(h.x, h.apple);
+     return;
+   }
++  auto io = h.pr.monitor(gLoan.deadline);
++  if (!io.available()) return;
+   uint32_t ports = 0;
+-  drainEvents(gHal, h.pr.x, h.pr.rings, &ports);
++  drainEvents(io, h.pr.x, h.pr.rings, &ports);
+   const unsigned count = h.x.maxPorts < 16 ? h.x.maxPorts : 16;
+   for (unsigned i = 1; i <= count; ++i) {
+-    const uint32_t v = gHal.rd(portscAt(h.x, i));
+-    if ((v & ~kPortChangeBits) == h.last[i - 1] && !(v & kPortChangeBits)) continue;
++    uint32_t v;
++    if (!io.read(i, v)) return;
++    const uint32_t previous = h.pr.last[i - 1];
++    if ((v & ~kPortChangeBits) == previous && !(v & kPortChangeBits)) continue;
+     const uint64_t at = nowMs() - h.start;
+     char what[32];
+     snprintf(what, sizeof what, "+%llu.%01llu s:", (unsigned long long)(at / 1000), (unsigned long long)(at % 1000 / 100));
+-    if ((v & ~kPortChangeBits) != h.last[i - 1]) {
++    if ((v & ~kPortChangeBits) != previous) {
+       ++h.changes;
+       portLine(h.x, i, v, what);
+     }
+-    h.last[i - 1] = v & ~kPortChangeBits;
+-    if ((v & kPortCcs) && !(v & kPortPed) && (v & kPortCsc) && gArgs.reset && portMajor(h.x, i) == 2) {
+-      const PortResetResult r = portReset(gHal, h.x, i);
++    h.pr.last[i - 1] = v & ~kPortChangeBits;
++    if (gArgs.reset && portMajor(h.x, i) == 2 && usb2ResetRequested(v, previous)) {
++      const PortResetResult r = h.pr.resetPort(i, gLoan.deadline);
+       note("port %u: reset: PORTSC %08x -> %08x in %u ms: %s%s", i, r.before, r.after, r.waitedMs, r.ok ? "enabled, " : r.why,
+            r.ok ? speedName(portSpeed(r.after)) : "");
+-      h.last[i - 1] = gHal.rd(portscAt(h.x, i)) & ~kPortChangeBits;
++      h.pr.last[i - 1] = r.after & ~kPortChangeBits;
++      if (!io.available()) return;
+     } else {
+-      portAck(gHal, h.x, i, v);
++      io.ack(i, v);
+     }
+   }
+ }
+@@ -1865,10 +1902,18 @@
+     if (diagnostic && ready && w.ucsiReady && gLoan.phase == LoanPhase::idle && nowMs() >= __atomic_load_n(&gLoanRequestAt, __ATOMIC_ACQUIRE)) a = SwitchAction::toHost;
+     bool present = false;
+     if (gLive.active) {
+-      for (unsigned i = 1; i <= gLive.x.maxPorts; ++i) present |= (gHal.rd(portscAt(gLive.x, i)) & kPortCcs) != 0;
++      auto io = gLive.pr.monitor(gLoan.deadline);
++      for (unsigned i = 1; i <= gLive.x.maxPorts; ++i) {
++        uint32_t v;
++        if (gArgs.handoff == 6) v = gHal.rd(portscAt(gLive.x, i));
++        else if (!io.read(i, v)) break;
++        present |= (v & kPortCcs) != 0;
++      }
++      const bool readable = gArgs.handoff == 6 || io.available();
+       const LoanEnd reason = gLoan.end(nowMs(), ready, v.connected, hostWitness, present);
+-      if (reason != LoanEnd::none) {
+-        note("usb-a2b loan END reason %s present %u", loanEndName(reason), present);
++      if (!readable || reason != LoanEnd::none) {
++        if (readable) note("usb-a2b loan END reason %s present %u", loanEndName(reason), present);
++        else note("usb-a2b loan END reason %s", reason == LoanEnd::timeout ? loanEndName(reason) : "USB clocks off");
+         a = SwitchAction::toDevice;
+       } else if (gLoan.diagnostic) a = SwitchAction::none;
+     }
+@@ -1905,6 +1950,7 @@
+     }
+     if (gLive.active && nowMs() >= gLive.nextPoll) {
+       livePoll(gLive);
++      if (gArgs.handoff != 6 && !gLive.pr.canPoll(gLoan.deadline)) continue;
+       gLive.nextPoll = nowMs() + gArgs.period;
+     }
+     // Sleep until woken or the next deadline (none: no timer at all).
+--- a/package/PianoUsbHost/tests/xhcihost_host.cpp
++++ b/package/PianoUsbHost/tests/xhcihost_host.cpp
+@@ -370,6 +370,8 @@
+   void wr(uint64_t pa, uint32_t v) { m.wr(pa, v); }
+   void delayUs(uint32_t us) { m.timeUs += us; }
+   void sleepMs(uint32_t ms) { m.timeUs += 1000ull * ms; }
++  uint64_t uptimeMs() const { return m.timeUs / 1000; }
++  bool coreClocked() { return surveyCoreClocks([&](uint64_t pa) { return m.rd(pa); }).coreOn; }
+   bool glueClocked()
+   {
+     const uint32_t g = m.rd(kGcc + kGccUsb30Gdsc);
+@@ -613,6 +615,16 @@
+   CHECK(pr.ok && (pr.after & kPortPed) && portSpeed(pr.after) == 3);
+   CHECK(!(m.portsc[0] & kPortPrc));   // acknowledged
+   CHECK(!portReset(h, x, 2).ok);      // nothing connected / USB 3
++  // QSCRATCH needs the sleep clock. The running xHCI register window does not.
++  Model idle;
++  const auto idleHost = bringUp(idle);
++  TestHal idleHal{idle};
++  idle.sleep = false;
++  CHECK(idleHost.noop.ok && idleHal.coreClocked() && !idleHal.glueClocked());
++  CHECK(portReset(idleHal, x, 1).ok && xhciStop(idleHal, x).ok);
++  CHECK(!backToDevice(idleHal, idleHost.sw, HostPolicy{}).ok);
++  idle.sleep = true;
++  CHECK(backToDevice(idleHal, idleHost.sw, HostPolicy{}).ok && clean(idle));
+   CHECK(portMajor(x, 1) == 2 && portMajor(x, 2) == 3 && portMajor(x, 3) == 0);
+   Rings rings;
+   rings.l = r.l;

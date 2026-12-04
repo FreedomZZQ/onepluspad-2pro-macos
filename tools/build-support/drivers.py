@@ -208,7 +208,7 @@ def usb_host():
         with tarfile.open(archive) as files:
             files.extractall(stage, filter='data')
         for name in ('erhai-usb-host.patch', 'erhai-usb-host-loan.patch', 'session-lifecycle.patch', 'nub-interrupt.patch',
-                     'host-role.patch'):
+                     'host-role.patch', 'usb2-root-reset.patch'):
             run('patch', '--batch', '--fuzz=0', '-p1', '-d', stage, '-i', host / name)
         pkg = stage / 'package'
         compile_driver('PianoUsbHost', [pkg / 'PianoUsbHost/PianoUsbHost.cpp'],

@@ -173,16 +173,21 @@ run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 
 [[test]]
 name = "usb-host-lifecycle"
-paths = ["drivers/soc/usb/host/", "pins/usb-host.lock.toml"]
+paths = ["drivers/soc/usb/host/", "pins/usb-host.lock.toml", "boards/erhai/board.toml"]
 needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/usb-host.lock.toml | head -n1)
-git -C "$BUILD/usb-host-upstream" archive "$c" package/PianoUsbHost package/PianoXhciHost | tar -x -C "$OUT"
-for p in erhai-usb-host erhai-usb-host-loan session-lifecycle nub-interrupt host-role; do
+git -C "$BUILD/usb-host-upstream" archive "$c" package/PianoUsbHost package/PianoXhciHost package/PianoDwc3/PianoUsbHw.h | tar -x -C "$OUT"
+for p in erhai-usb-host erhai-usb-host-loan session-lifecycle nub-interrupt host-role usb2-root-reset; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/usb/host/$p.patch"
 done
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/package/PianoUsbHost" drivers/soc/usb/host/tests/lifecycle.cpp -o "$OUT/t"
 "$OUT/t"
+python3 drivers/soc/usb/host/board-header.py boards/erhai/board.toml "$OUT/ErhaiUsbHostBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -I"$OUT/package/PianoDwc3" -I"$OUT/package/PianoUsbHost" drivers/soc/usb/host/tests/root-reset.cpp -o "$OUT/root-reset"
+"$OUT/root-reset"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -I"$OUT/package/PianoDwc3" -I"$OUT/package/PianoUsbHost" "$OUT/package/PianoUsbHost/tests/xhcihost_host.cpp" -o "$OUT/xhcihost"
+"$OUT/xhcihost"
 '''
 
 [[test]]
@@ -192,7 +197,7 @@ needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/usb-host.lock.toml | head -n1)
 git -C "$BUILD/usb-host-upstream" archive "$c" package/PianoUsbHost package/PianoXhciHost | tar -x -C "$OUT"
-for p in erhai-usb-host erhai-usb-host-loan session-lifecycle nub-interrupt host-role; do
+for p in erhai-usb-host erhai-usb-host-loan session-lifecycle nub-interrupt host-role usb2-root-reset; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/usb/host/$p.patch"
 done
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/package/PianoUsbHost" drivers/soc/usb/host/tests/nub_interrupt.cpp -o "$OUT/t"
