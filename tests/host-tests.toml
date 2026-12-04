@@ -127,6 +127,29 @@ paths = ["drivers/soc/power/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power -Idrivers/soc/power/protocol drivers/soc/power/tests/charge.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "power-usb-otg"
+paths = ["drivers/soc/power/"]
+run = '''
+p=drivers/soc/power
+flags=(-Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all)
+cc -std=c11 "${flags[@]}" -c "$p/protocol/BatteryBattmgr.c" -o "$OUT/battery.o"
+c++ -std=c++17 "${flags[@]}" -I"$p" -I"$p/protocol" "$p/tests/otg.cpp" "$OUT/battery.o" -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "power-usb-port"
+paths = ["drivers/soc/power/", "pins/audio.lock.toml"]
+needs = ["BUILD"]
+run = '''
+p=drivers/soc/power
+flags=(-Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all)
+cc -std=c11 "${flags[@]}" -c "$p/protocol/BatteryBattmgr.c" -o "$OUT/battery.o"
+c++ -std=c++17 "${flags[@]}" -I"$p" -I"$p/protocol" -I"$BUILD/audio/source/package/PianoPower" "$p/tests/port.cpp" "$OUT/battery.o" -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "power-seam"
 paths = ["drivers/soc/power/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power -Idrivers/soc/power/pump -Idrivers/soc/power/protocol drivers/soc/power/tests/seam.cpp -o $OUT/t && $OUT/t"
@@ -173,15 +196,16 @@ run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 
 [[test]]
 name = "usb-host-lifecycle"
-paths = ["drivers/soc/usb/host/", "pins/usb-host.lock.toml"]
+paths = ["drivers/soc/usb/host/", "drivers/soc/power/UsbRoleObservation.h", "pins/usb-host.lock.toml", "pins/audio.lock.toml"]
 needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/usb-host.lock.toml | head -n1)
-git -C "$BUILD/usb-host-upstream" archive "$c" package/PianoUsbHost package/PianoXhciHost | tar -x -C "$OUT"
+git -C "$BUILD/usb-host-upstream" archive "$c" package/PianoUsbHost package/PianoXhciHost package/include/PianoUsbcContract.h package/PianoDwc3/PianoUsbHw.h | tar -x -C "$OUT"
 for p in erhai-usb-host erhai-usb-host-loan session-lifecycle nub-interrupt host-role; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/usb/host/$p.patch"
 done
-c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/package/PianoUsbHost" drivers/soc/usb/host/tests/lifecycle.cpp -o "$OUT/t"
+python3 drivers/soc/usb/host/board-header.py boards/erhai/board.toml "$OUT/ErhaiUsbHostBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -I"$OUT/package/PianoDwc3" -I"$OUT/package/PianoUsbHost" -Idrivers/soc/power -I"$BUILD/audio/source/package/PianoPower" drivers/soc/usb/host/tests/lifecycle.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 

@@ -38,7 +38,8 @@ struct Facts {
         uint32_t pdo[7] = {};
     } port;
     unsigned limit = 0;              // user end threshold in %, 0 or 80
-    bool stop = false;               // the driver is stopping
+    bool usbSource = false;          // the charger must keep its buck output disabled
+    bool stop = false;               // stop the charge input for shutdown or to supply USB
     PumpStatus pump;                 // the charge pump session's last report
 };
 
@@ -67,7 +68,7 @@ inline bool fixedPdo(uint32_t pdo, uint32_t mv) {
 
 inline Source classify(const Facts &f, uint32_t fixedMv) {
     Source s;
-    // The tablet must be the sink: as a USB host it charges nothing.
+    // A dock can supply the tablet while the tablet hosts its USB devices.
     s.online = f.usb.known && f.usb.online && !(f.port.known && !(f.port.connected && f.port.sink));
     // POWER_SUPPLY_USB_TYPE_SDP (1) and _CDP (3). PD_SDP (17) is a PD source.
     s.computerPort = s.online && (f.usb.adapterType == 1 || f.usb.adapterType == 3);

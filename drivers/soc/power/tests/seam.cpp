@@ -271,6 +271,7 @@ struct World {
                 if (w.value == 5000 && online()) vbusMv = 5000;
             }
             if (w.lever == ep::Aicl) aicls++;
+            m.submitted();
             m.ack(result, now);
             nextModel = now + 150;
             return;

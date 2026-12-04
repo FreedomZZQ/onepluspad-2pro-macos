@@ -186,7 +186,9 @@ static int set_allowed(const PbmState *b, uint32_t opcode, uint32_t property)
         return property == PbmPropUsbInputLimit ||
                (oplus && (property == PbmPropOplusRerunAicl || property == PbmPropOplusPpsVolt ||
                           property == PbmPropOplusPpsCurr || property == PbmPropOplusPpsMosCtrl ||
-                          property == PbmPropOplusPpsCpModeInit || property == PbmPropOplusPpsEnable));
+                          property == PbmPropOplusPpsCpModeInit || property == PbmPropOplusPpsEnable ||
+                          property == PbmPropOplusOtgApEnable || property == PbmPropOplusOtgSwitch ||
+                          property == PbmPropOplusOtgCurrent || property == PbmPropOplusOtgVbus));
     if (opcode != PBM_OP_BATTERY_SET) return 0;
     if (property == PbmPropFloatVoltage || property == PbmPropChargeControlLimit) return 1;
     return oplus && (property == PbmPropOplusChargeEnable || property == PbmPropOplusSetPdo ||
@@ -255,6 +257,12 @@ void pagani_bm_timeout(PbmState *b)
     b->valid &= ~pagani_bm_bit(b->cursor);
     advance(b);
     finish(b);
+}
+
+void pagani_bm_send_failed(PbmState *b, int error)
+{
+    if (b->set_in_flight) set_finished(b, error);
+    else pagani_bm_timeout(b);
 }
 
 int pagani_bm_receive(PbmState *b, const uint8_t *data, uint32_t length)

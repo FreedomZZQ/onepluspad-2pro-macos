@@ -27,6 +27,11 @@ struct ChargeModel {
     bool online = false, portConnected = false, held = false, stallOff = false;
     bool releasing = false, releaseEnable = false;
     bool fccTouched = false, pendingOffline = false;
+    // An unplugged charger may refuse its final writes. The charging policy
+    // can stop trying offline, but the USB source still needs a confirmed stop.
+    bool restorePdo = false, restoreQc = false, restorePps = false;
+    Want restoreIcl, restoreFcc;
+    bool usbStopUnknown = false, chargeWriteSent = false;
     Plan planned;                     // the last decision's plan
     uint32_t fccSaved = 0;
     uint64_t correctAt[2] = {};       // CHG_EN, FCC readback corrections
@@ -66,6 +71,39 @@ struct ChargeModel {
             holdSince != 0 || supply.ppsDirty ||
             (online && (r.open || r.closing || r.reserved || r.pps.reserved || pumpFirst));
     }
+    // Before driving VBUS, finish lowering the charger voltage and let the
+    // pump driver finish its stop, including any watchdog wait.
+    bool usbInputReleased(const PumpStatus &pump, bool measured, int32_t vbusUV) const {
+        return measured && PumpRoute::safeToSource(vbusUV) &&
+            !restorePdo && !restoreQc && !restorePps && !restoreIcl.on && !restoreFcc.on && !usbStopUnknown &&
+            !supply.raisedPath() && !supply.pdoTouched && !supply.qcTouched && !supply.ppsDirty &&
+            !supply.pump.open && !supply.pump.closing && pump.end != PumpStatus::Running &&
+            !levers.inFlight && !levers.script.active();
+    }
+    void requestUsbRelease() {
+        if (restorePdo) supply.pdoTouched = true;
+        if (restoreQc) supply.qcTouched = true;
+        if (restoreIcl.on) { supply.iclTouched = true; supply.iclSaved = restoreIcl.value; }
+        if (restoreFcc.on) { fccTouched = true; fccSaved = restoreFcc.value; }
+        if (restorePps && !supply.ppsDirty) {
+            supply.ppsDirty = true;
+            supply.ppsReverted = false;
+            supply.ppsRevertTries = 0;
+            supply.ppsRevertAt = 0;
+        }
+    }
+
+    void submitted() { chargeWriteSent = true; }
+
+    void lostChargeWrite() {
+        if (!levers.inFlight || !chargeWriteSent) return;
+        const Lever w = levers.pending.lever;
+        // A delayed reply names the property, not the requested value. After
+        // losing a write that controls the input path we cannot use a later
+        // reply to prove it is off. Keep boost off for this boot.
+        if (w == Pdo || w == Qc || w == QcDetect || w == Fcc || w == Icl ||
+            (levers.scripted && ppsScript != PpsScript::None)) usbStopUnknown = true;
+    }
     // A kept pump tail outlives the source's power: the plug is detected,
     // nothing arrives. Past the reset window that source charges nothing.
     bool unpowered(uint64_t now) const { return holdSince && now >= holdSince + PumpRoute::resetMs; }
@@ -77,7 +115,7 @@ struct ChargeModel {
 
     // The channel was rebuilt: the firmware kept its state, the replies were
     // lost. A write sequence goes on with the step whose answer was lost.
-    void transportReset() { levers.forget(); }
+    void transportReset() { lostChargeWrite(); levers.forget(); }
     // The charger service restarted: its input votes are gone too, and a
     // write sequence in progress lost its earlier steps. What the pump path
     // learnt about this attachment stays, and so does a PPS revert owed.
@@ -85,20 +123,23 @@ struct ChargeModel {
         const PumpRoute pump = supply.pump;
         const bool dirty = supply.ppsDirty;
         const uint16_t ppsMa = supply.ppsMa;
-        levers.forget(); levers.script = {}; ppsScript = PpsScript::None;
+        transportReset(); levers.script = {}; ppsScript = PpsScript::None;
         supply = {}; supply.pump = pump; fccTouched = false;
         supply.ppsDirty = dirty; supply.ppsMa = ppsMa;
         ppsRestart = pump.open && pump.kind == PumpWant::Pps;
     }
-    // After a system sleep the firmware may have changed anything.
-    void wake() { levers.forget(); }
+    // The firmware may have changed applied values during sleep. The codec
+    // retains its pending command and extends its deadline on wake.
+    void wake() { levers.forgetValues(); }
 
     void ack(int result, uint64_t now) {
         if (!levers.inFlight) return;
+        if (result == -60) lostChargeWrite();
         const Write w = levers.pending;
         levers.inFlight = false;
         last = w; lastResult = result;
         if (!result) {
+            inputWriteApplied(w);
             levers.applied[w.lever] = {true, w.value};
             if (w.lever == Aicl) supply.aiclDone = true;
             // HVDCP detection leaves the QC voltage to the firmware.
@@ -177,7 +218,10 @@ struct ChargeModel {
             pumpReason(f, s);
             ppsReason(f, s);
         }
-        if (releasing && levers.cellDone(p)) { cell = {}; releasing = false; }
+        // qcom_battmgr_charge_enable masks every enable while the tablet
+        // supplies USB, including the buck state restored after unplug.
+        if (f.usbSource && p.enable.on) p.enable.value = 0;
+        if (releasing && !f.usbSource && levers.cellDone(p)) { cell = {}; releasing = false; }
         ppsWrites(f, p, now);
         publish(now);
         // The pump session takes a buck sample once the firmware acknowledged
@@ -186,8 +230,11 @@ struct ChargeModel {
             levers.same(Icl, Supply::suspendUA) && f.usb.known && f.usb.ibusKnown;
         pumpWant.buckUA = pumpWant.buckSampled ? f.usb.ibusUA : 0;
 
-        const Write w = levers.next(p, now);
+        Write w = levers.next(p, now);
+        // A PPS sequence may have been built before the cable changed.
+        if (f.usbSource && w.lever == ChgEn) w.value = 0;
         if (w.valid) {
+            chargeWriteSent = false;
             levers.inFlight = true; levers.pending = w; levers.scripted = levers.script.active();
             pendingOffline = !online;
         }
@@ -196,6 +243,24 @@ struct ChargeModel {
     }
 
 private:
+    // After unplug, the firmware may refuse even a request for 5 V. Remember
+    // the settings it accepted so a refused first raise needs no undo.
+    void inputWriteApplied(const Write &w) {
+        if (w.lever == Pdo) restorePdo = w.value != Supply::defaultMv;
+        if (w.lever == Qc) restoreQc = w.value != Supply::defaultMv;
+        if (levers.scripted && ppsScript == PpsScript::Entry) restorePps = true;
+        // Linux's pd_stop restores the limits in force before the first change.
+        if (w.lever == Fcc && (restoreFcc.on || fccTouched)) {
+            if (!restoreFcc.on) restoreFcc.value = fccSaved;
+            restoreFcc.on = w.value != restoreFcc.value;
+        }
+        if (w.lever == Icl && (restoreIcl.on || supply.iclTouched || supply.suspended || supply.vote)) {
+            if (!restoreIcl.on)
+                restoreIcl.value = supply.iclTouched ? supply.iclSaved : Supply::releaseUA;
+            restoreIcl.on = w.value != restoreIcl.value;
+        }
+    }
+
     // What the pump session gets from this decision. Each change of the
     // session, its kind, online or the attachment is a new want; a report
     // answers it once the session stepped with it (PumpStatus::seen). The
@@ -595,6 +660,7 @@ private:
             r.pps.refusedAt = now;
             break;
         case PpsScript::Revert:
+            if (!sc.refused) restorePps = false;
             if (sc.refused) ppsRevertRefusals++;
             supply.ppsReverted = !sc.refused || ++supply.ppsRevertTries >= Supply::ppsRevertRuns;
             supply.ppsRevertAt = now + (supply.ppsReverted ? Supply::ppsRecheckMs : Levers::retryMs);

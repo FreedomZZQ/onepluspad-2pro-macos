@@ -22,6 +22,8 @@ struct Sim {
     std::vector<Write> log;
     std::vector<int> results;     // firmware answers for the next writes, 0 when empty
     int reject = -1;              // a lever the firmware always refuses
+    int rejectResult = 7;
+    int wakeBeforeReply = -1;
     bool stuck = false;           // the pump session does not step
     bool stuckOnOpen = false;     // ... from the first open on
     bool wanted = false;          // the session as the pump last saw it
@@ -78,8 +80,14 @@ struct Sim {
     written:
         if (!w.valid) return false;
         log.push_back(w);
-        int r = w.lever == reject ? 7 : 0;
+        int r = w.lever == reject ? rejectResult : 0;
         if (!results.empty()) { r = results.front(); results.erase(results.begin()); }
+        if (r != -1) m.submitted();
+        if (w.lever == wakeBeforeReply) {
+            wakeBeforeReply = -1;
+            m.wake();
+            assert(m.levers.inFlight);
+        }
         m.ack(r, now);
         if (!r && w.lever == Icl) f.usb.iclUA = w.value;
         if (!r && w.lever == Fcc) f.battery.fccUA = w.value;
@@ -132,6 +140,141 @@ struct Sim {
 };
 
 int main() {
+    for (Lever limit : {Icl, Fcc}) {
+        for (bool accepted : {false, true}) {
+            ChargeModel model;
+            model.supply.iclTouched = model.fccTouched = true;
+            model.supply.iclSaved = model.fccSaved = 500000;
+            model.levers.pending = {true, limit, 500000};
+            model.levers.inFlight = true;
+            if (accepted) model.submitted();
+            assert(!model.restoreIcl.on && !model.restoreFcc.on);
+            model.ack(-60, 1);
+            assert(model.usbStopUnknown == accepted);
+        }
+    }
+    for (Lever limit : {Icl, Fcc}) {
+        Sim s;
+        s.raise();
+        s.reject = limit;
+        s.wakeBeforeReply = Pdo;
+        s.f.usb.online = s.f.port.connected = false;
+        s.f.usb.vbusUV = 0;
+        const auto unplug = s.mark();
+        s.run(20000, 1000);
+        const uint32_t saved = limit == Fcc ? 4000000 : 1500000;
+        assert(s.find(Pdo, 5000, unplug) >= 0 && s.find(limit, saved, unplug) >= 0);
+        assert(s.wakeBeforeReply == -1 && !s.m.usbStopUnknown && !s.m.usbInputReleased(s.f.pump, true, 0));
+        s.reject = -1;
+        s.f.usbSource = s.f.stop = true;
+        s.m.requestUsbRelease();
+        s.run(12000, 1000);
+        assert(s.m.usbInputReleased(s.f.pump, true, 0));
+    }
+    for (Lever rail : {Pdo, Qc}) {
+        for (int firstRaise : {-1, 7, -60}) {
+            Sim s;
+            if (rail == Qc) { s.dcp(); s.f.usb.adapterType = 0x81; }
+            s.reject = rail;
+            s.rejectResult = firstRaise;
+            s.tick(1000);
+            assert(s.find(rail, 9000) >= 0);
+            s.rejectResult = 7; // the absent charger refuses a restore
+            s.f.port.connected = s.f.usb.online = false;
+            s.f.usb.vbusUV = 0;
+            s.run(10000);
+            s.m.requestUsbRelease();
+            // Only a lost reply leaves the outcome of this first raise unknown.
+            assert(s.m.usbInputReleased(s.f.pump, true, 0) == (firstRaise != -60));
+        }
+    }
+    const struct { Lever lever; uint32_t value; } firstChanges[] = {
+        {Icl, 500000}, {Fcc, 6000000}, {PpsEn, 1},
+    };
+    for (const auto &change : firstChanges) {
+        for (int result : {0, 7, -60}) {
+            Sim s;
+            if (change.lever == PpsEn) s.pps(3000);
+            s.reject = change.lever;
+            s.rejectResult = result;
+            s.tick(1000);
+            if (change.lever == Fcc) s.f.usb.vbusUV = 9000000;
+            s.tick(1000);
+            assert(s.find(change.lever, change.value) >= 0);
+            s.f.port.connected = s.f.usb.online = false;
+            s.f.usb.vbusUV = 0;
+            s.f.stop = s.f.usbSource = true;
+            s.rejectResult = 7;
+            s.m.requestUsbRelease();
+            s.run(40000, 1000);
+            // The charger refused the restore. A change it accepted, or
+            // one that may have reached it, must still keep the boost off.
+            assert(s.m.usbInputReleased(s.f.pump, true, 0) == (result == 7));
+        }
+    }
+    for (int error : {-1, -60}) {
+        Sim s;
+        s.tick();
+        s.f.usb.vbusUV = 9000000;
+        s.tick();
+        s.reject = Pdo;
+        s.rejectResult = error;
+        s.f.port.connected = s.f.usb.online = false;
+        s.f.usb.vbusUV = 0;
+        s.tick();
+        s.f.usbSource = s.f.stop = true;
+        s.reject = -1;
+        s.m.requestUsbRelease();
+        s.run(20000);
+        // A write refused locally cannot have a late reply. A transmitted
+        // 5 V write that timed out can, even after another appears to succeed.
+        assert(s.m.usbInputReleased(s.f.pump, true, 0) == (error == -1));
+    }
+    for (Lever rail : {Pdo, Qc, Mos, PpsEn}) {
+        Sim s;
+        const bool pps = rail == Mos || rail == PpsEn;
+        if (pps) s.pps(3000);
+        if (rail == Qc) { s.dcp(); s.f.usb.adapterType = 0x81; }
+        s.tick(1000);
+        if (!pps) s.f.usb.vbusUV = 9000000;
+        s.tick(1000);
+        assert(s.find(rail, pps ? 1 : 9000) >= 0);
+        const auto unplug = s.mark();
+        s.reject = rail;
+        s.f.usb.online = s.f.port.connected = false;
+        s.f.usb.vbusUV = 0;
+        s.run(30000, 1000);
+        assert(s.find(rail, pps ? 0 : 5000, unplug) >= 0);
+        assert(!s.m.usbInputReleased(s.f.pump, true, 0));
+        // A later dock request gives the refused shutdown another chance.
+        s.f.stop = s.f.usbSource = true;
+        s.reject = -1;
+        s.m.requestUsbRelease();
+        const auto at = s.mark();
+        s.run(20000, 1000);
+        assert(s.find(rail, pps ? 0 : 5000, at) >= 0);
+        assert(s.m.usbInputReleased(s.f.pump, true, 0));
+    }
+    { // Keep the normal buck and the unplug restore off while USB owns VBUS.
+        Sim s; s.tick();
+        unsigned at = s.mark();
+        s.f.usbSource = s.f.stop = true;
+        s.tick();
+        assert(s.find(ChgEn, 0, at) >= 0 && s.find(ChgEn, 1, at) < 0);
+        at = s.mark();
+        s.f.port.connected = s.f.usb.online = false;
+        s.tick();
+        assert(s.find(ChgEn, 1, at) < 0);
+        s.f.usbSource = s.f.stop = false;
+        s.tick();
+        assert(s.find(ChgEn, 1, at) >= 0);
+    }
+    { // A queued PPS step also respects a source request received since planning it.
+        Sim s; s.m.levers.script.add(ChgEn, 1);
+        s.f.usbSource = s.f.stop = true;
+        s.step();
+        assert(s.find(ChgEn, 0) == 0 && s.find(ChgEn, 1) < 0);
+    }
     { // Property 6 may report SDP; property 7 says PD_SDP and UCSI has a fixed 9 V object.
         Sim s; s.tick();
         const int fv = s.find(Fv, 4490), limit = s.find(Icl, 500000), pdo = s.find(Pdo, 9000);

@@ -38,6 +38,10 @@ extern "C" {
 #define PBM_MESSAGE_MAX 64u         /* the longest message this codec reads (answers are 24 bytes, notifications 16) */
 #define PBM_PENDING_SETS 4u
 
+/* The Erhai charger firmware requests or releases power for a USB peripheral. */
+#define PBM_NOTIFY_OTG_ENABLE  0x50u
+#define PBM_NOTIFY_OTG_DISABLE 0x51u
+
 /* Property layouts. */
 enum {PbmLayoutUnknown = 0, PbmLayoutOplus = 1, PbmLayoutQti = 2};
 
@@ -50,6 +54,10 @@ enum {
     PbmPropOplusFullPara = 48,      /* battery, OPLUS layout only: gauge full parameters (temperature region, FFC stage) */
     PbmPropOplusSetFull = 64,       /* battery, OPLUS layout only: the AP's full decision for the gauge */
     PbmPropUsbInputLimit = 5,       /* usb: input current limit, uA; 0 suspends the input, 0xffffffff lifts the host's limit */
+    PbmPropOplusOtgApEnable = 17,   /* usb: let the AP manage peripheral power */
+    PbmPropOplusOtgSwitch = 18,     /* usb: start detecting peripherals */
+    PbmPropOplusOtgVbus = 24,       /* usb: supply VBUS, 0/1 */
+    PbmPropOplusOtgCurrent = 64,    /* usb: VBUS boost current limit, mA */
     PbmPropOplusRerunAicl = 67,     /* usb, OPLUS layout only: rerun input current limit detection, value 0 */
     PbmPropOplusSetQc = 26,         /* battery, OPLUS layout only: QC voltage, mV; 0 asks the firmware to detect HVDCP */
     PbmPropOplusFastchgAllow = 46,  /* battery, OPLUS layout only: the AP allows the pump path, 0/1 */
@@ -89,7 +97,7 @@ typedef struct {
     uint8_t set_in_flight;
     uint32_t sets_sent, sets_ok, sets_failed, sets_dropped;
     PbmSet last_set;                /* the last answered or timed out write */
-    int32_t last_set_result;        /* its result: 0 taken, the firmware's code, -60 timed out */
+    int32_t last_set_result;        /* 0 taken, firmware or send error, -60 timed out */
     uint32_t last_set_done;         /* counts every finished write (the owner watches it) */
 } PbmState;
 
@@ -107,6 +115,8 @@ int pagani_bm_set(PbmState *b, uint32_t opcode, uint32_t property, uint32_t valu
 uint32_t pagani_bm_next(PbmState *b, uint8_t out[PBM_REQUEST_BYTES]);
 /* The owner's request timer ran out: the field is skipped, or the write finishes as timed out. */
 void pagani_bm_timeout(PbmState *b);
+/* A write refused by the local send queue cannot receive a firmware reply. */
+void pagani_bm_send_failed(PbmState *b, int error);
 /* 1 while a request waits for its answer. */
 int pagani_bm_busy(const PbmState *b);
 /* A message from the channel; returns one of the Pbm* results. */

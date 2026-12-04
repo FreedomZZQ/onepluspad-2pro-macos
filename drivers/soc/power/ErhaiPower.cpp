@@ -9,6 +9,9 @@
 #include "UsbcPan.h"
 #include "ChargeModel.h"
 #include "PumpLink.h"
+#include "PowerInbox.h"
+#include "UsbPort.h"
+#include "UsbRoleObservation.h"
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSDictionary.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -19,18 +22,16 @@
 
 namespace erhaipower {
 constexpr uint32_t pdUp = 0x1fffffff;
-constexpr unsigned slots = 32;
-struct Frame {
-    uint32_t epoch, pd, size;
-    uint8_t bytes[PIANO_CONTRACT_REQUEST_MAX];
-};
 struct Runtime {
     IOService *service;
     PianoAdspChannel *channel;
     IOLock *lock;
     bool registered, up, wake;
-    uint32_t epoch, head, count, dropped;
-    Frame inbox[slots];
+    uint32_t epoch;
+    OtgRequest otgRequest;
+    uint32_t otgPD, unplugs;
+    bool portPowered;
+    PowerInbox inbox;
 };
 static Runtime runtime;
 static bool portEvents;
@@ -41,7 +42,7 @@ static IOPMDriverAssertionID awake; // held while the AP supervises a charge
 static uint64_t relinkAt, relinkMs; // UCSI quarantine recovery
 static uint32_t relinks;
 static IOLock *snapshotLock;
-static PianoUsbcObservation observation;
+static PianoUsbcObservation observation, pendingObservation;
 static uint32_t observationGeneration;
 static uint32_t observationPD;
 // The charge pump driver's side (PumpLink.h). The wake-up is set without a lock, so the pump can attach before this
@@ -61,15 +62,25 @@ static PumpLinkState pumpLink;
 // on its 250 ms tick (sc8547a's attach work) and counts a reading older than 1 s as failed.
 constexpr uint64_t pumpPeriodMs = 250;
 
-extern "C" void piano_usbc_observation(PianoUsbcObservation *out) {
+extern "C" bool erhai_usb_port_observation(PianoUsbcObservation *out, bool activeHost, uint32_t *unplugs) {
     IOLock *lock = __atomic_load_n(&snapshotLock, __ATOMIC_ACQUIRE);
     *out = {};
-    if (!lock) return;
+    if (unplugs) *unplugs = 0;
+    if (!lock) return false;
     uint32_t pd;
-    if (piano_qrtr_charger_pd(&pd) != pdUp) return;
+    if (piano_qrtr_charger_pd(&pd) != pdUp) return false;
     IOLockLock(lock);
-    if (runtime.up && pd == observationPD) *out = observation;
+    bool powered = false;
+    if (runtime.up && pd == observationPD && !__atomic_load_n(&pdStop, __ATOMIC_RELAXED)) {
+        *out = activeHost && !observation.valid ? pendingObservation : observation;
+        if (unplugs) *unplugs = runtime.unplugs;
+        powered = out->valid && runtime.portPowered;
+    }
     IOLockUnlock(lock);
+    return powered;
+}
+extern "C" void piano_usbc_observation(PianoUsbcObservation *out) {
+    erhai_usb_port_observation(out, false, nullptr);
 }
 
 // Every field, so a change of any reaches the other side: a field added to ChargePump.h is added here too.
@@ -128,22 +139,35 @@ extern "C" void erhai_power_pump_power(const PumpPower *power) {
 }
 static void link(void *, int up) {
     IOLockLock(runtime.lock);
-    if (runtime.up != bool(up)) { runtime.up = up; ++runtime.epoch; }
+    if (runtime.up != bool(up)) {
+        runtime.up = up;
+        ++runtime.epoch;
+        runtime.otgRequest = {};
+        runtime.portPowered = false;
+        observation = {};
+        pendingObservation = {};
+    }
     signal();
     IOLockUnlock(runtime.lock);
 }
 static void receive(void *, const uint8_t *bytes, uint32_t size) {
-    if (!bytes || size < 12 || size > sizeof(Frame::bytes)) return;
+    if (!bytes || size < 12) return;
     uint32_t owner = pbat_le32(bytes), generation;
-    if ((owner != PBM_OWNER && owner != PIANO_CONTRACT_OWNER && !(portEvents && owner == USBC_PAN_OWNER)) ||
-        piano_qrtr_charger_pd(&generation) != pdUp) return;
+    if (owner != PBM_OWNER && owner != PIANO_CONTRACT_OWNER && !(portEvents && owner == USBC_PAN_OWNER)) return;
+    const bool ready = piano_qrtr_charger_pd(&generation) == pdUp;
     IOLockLock(runtime.lock);
-    if (runtime.up && runtime.count < slots) {
-        Frame &f = runtime.inbox[(runtime.head + runtime.count++) % slots];
-        f.epoch = runtime.epoch; f.pd = generation; f.size = size;
-        memcpy(f.bytes, bytes, size);
-    } else ++runtime.dropped;
-    signal();
+    // Keep the latest power request even if the telemetry inbox is full.
+    // A lost "off" would leave the tablet supplying a disconnected port.
+    if (ready && runtime.up && owner == PBM_OWNER) {
+        if (runtime.otgPD != generation) {
+            runtime.otgPD = generation;
+            runtime.otgRequest = {};
+            runtime.portPowered = false;
+        }
+        if (runtime.otgRequest.receive(bytes, size)) runtime.portPowered = false;
+    }
+    const uint32_t otgChange = runtime.otgPD == generation ? runtime.otgRequest.change : 0;
+    if (runtime.inbox.receive(bytes, size, runtime.epoch, generation, runtime.up, ready, otgChange)) signal();
     IOLockUnlock(runtime.lock);
 }
 
@@ -159,6 +183,9 @@ struct Session {
     PianoChargeContract contract;
     UsbcPanState port;
     ChargeModel model;
+    UsbOtg otg;
+    UsbInputSample input;
+    UsbRoleObservation role;
 };
 static Session session;
 static bool usbDecided;            // the model has decided on the USB fields: its online stands for the source
@@ -174,12 +201,22 @@ static void connector(uint64_t now);
 static Facts facts(uint64_t now);
 static void reset(uint32_t epoch, uint32_t pd, bool ready) {
     ChargeModel model = session.model;
+    UsbOtg otg = session.otg;
+    // The ADSP can deliver an old read after its charger service reappears.
+    const auto inputReplies = session.input.replies;
+    const uint32_t unplugs = session.role.unplugs;
+    otg.reset();
     // A new charger service generation cleared the firmware's own state; a
     // rebuilt channel only lost the replies in flight.
     if (pd != session.pd) model.firmwareReset();
     else model.transportReset();
     bzero(&session, sizeof(session));
     session.model = model;
+    session.otg = otg;
+    session.input.replies = inputReplies;
+    session.input.replies.online.restart();
+    session.input.replies.voltage.restart();
+    session.role.unplugs = unplugs;
     relinkAt = 0;
     session.epoch = epoch; session.pd = pd; session.ready = ready;
     erhai_battery_init(&session.battery);
@@ -320,7 +357,16 @@ static void dispatch(const Frame &f, uint64_t now) {
         return;
     }
     if (pbat_le32(f.bytes) == PIANO_CONTRACT_OWNER) {
+        const unsigned stage = c.stage;
+        const uint32_t failures = c.failures;
+        const uint32_t unplugs = session.role.unplugs;
         int change = piano_contract_receive(&c, now, f.bytes, f.size);
+        const bool changed = session.role.received(c, stage);
+        if (session.role.unplugs != unplugs) session.otg.disconnected(f.otgChange);
+        if (c.failures != failures || changed) {
+            ++observationGeneration;
+            session.input.refresh(session.battery);
+        }
         if (change == 2 && c.valid && !(c.features & 16u) && c.pdos)
             c.pdo_origin = PIANO_CONTRACT_PDO_FIRMWARE;
         if (change == 2 || change < 0) connector(now);
@@ -334,7 +380,7 @@ static void dispatch(const Frame &f, uint64_t now) {
         PbmState &b = session.battery;
         uint32_t responses = b.responses;
         const unsigned asked = b.in_flight ? b.cursor : PbmFields;
-        int result = erhai_battery_receive(&b, f.bytes, f.size);
+        int result = session.input.receive(b, f.bytes, f.size);
         if (asked < PbmFields && (result == PbmAnswer || result == PbmCycleDone) && pagani_bm_has(&b, asked))
             session.readAt[asked] = now;
         if (result == PbmEnabled) session.awaitingSubscription = false;
@@ -390,7 +436,8 @@ static Facts facts(uint64_t now) {
         for (unsigned i = 0; i < f.port.pdos; ++i) f.port.pdo[i] = c.source_pdo[i];
     }
     f.limit = __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED);
-    f.stop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED);
+    f.usbSource = session.otg.inhibitsCharge();
+    f.stop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED) || f.usbSource;
     return f;
 }
 
@@ -462,9 +509,31 @@ static void charge(uint64_t now) {
         const LeverAddress &a = leverAddress[m.levers.pending.lever];
         const bool ours = m.levers.inFlight && w.tag == m.levers.pending.lever + 1 &&
             w.opcode == a.opcode && w.property == a.property && w.value == m.levers.pending.value;
-        if (ours) m.ack(b.last_set_result, clock);
-        s.decideAfter = b.cycles_done + (b.refresh_wanted ? 2 : 1);
+        if (ours) {
+            m.ack(b.last_set_result, clock);
+            s.input.replies.voltage.restart();
+            s.decideAfter = b.cycles_done + (b.refresh_wanted ? 2 : 1);
+        } else if (w.tag == 0 && w.opcode == PBM_OP_USB_SET) {
+            s.otg.complete(b.last_set_result);
+            if (w.property == PbmPropOplusOtgVbus) s.input.refresh(b);
+        }
     }
+    const bool known = piano_contract_status_fresh(&s.contract, now);
+    const bool sink = known && s.contract.connected && s.contract.sink;
+    s.input.connector(b, known, sink);
+    bool released = false;
+    if (s.otg.wantsPower() && !s.otg.powered) {
+        IOLockLock(runtime.lock);
+        const PumpStatus pump = pumpLink.status;
+        IOLockUnlock(runtime.lock);
+        const bool measured = s.input.voltage(b) && b.cycles_done >= s.decideAfter;
+        // A provider role can outlive the cable it described. Check incoming
+        // power on this attachment even when UCSI still calls us the source.
+        released = s.input.online(b, false) && m.usbInputReleased(pump, measured, b.value[PbmUsbVoltage]);
+    }
+    const auto cmd = s.otg.next(__atomic_load_n(&pdStop, __ATOMIC_RELAXED),
+                                s.role.blocksBoost(s.contract), released);
+    if (!s.readingPdos && s.otg.queue(b, cmd, ERHAI_OTG_BOOST_MA)) return;
     if (m.levers.inFlight || b.queued || b.set_in_flight || s.readingPdos ||
         b.cycles_done == s.decided || b.cycles_done < s.decideAfter) return;
     s.decided = b.cycles_done;
@@ -532,6 +601,8 @@ static void pump(uint64_t now) {
         if (now >= relinkAt) {
             piano_contract_link(&c, true);
             c.connector = ERHAI_UCSI_CONNECTOR;
+            ++observationGeneration;
+            s.input.refresh(b);
             ++relinks; relinkAt = 0;
         }
     } else if (piano_contract_status_fresh(&c, now)) relinkMs = 0;
@@ -548,7 +619,7 @@ static void pump(uint64_t now) {
      * agreeing connector-status replies. Keep the battery owner serialized. */
     bool verify = c.stage == PianoContractVerify && !c.wire && !c.in_flight && !(c.features & 16u);
     if (!verify) s.attemptedPdos = false;
-    if (verify && !s.attemptedPdos && !pagani_bm_busy(&b)) {
+    if (verify && !s.attemptedPdos && !b.queued && !pagani_bm_busy(&b)) {
         pbat_put32(bytes, PBM_OWNER); pbat_put32(bytes+4, PBM_TYPE_REQUEST);
         pbat_put32(bytes+8, ERHAI_READ_PDOS); pbat_put32(bytes+12, 512);
         s.attemptedPdos = true;
@@ -560,11 +631,20 @@ static void pump(uint64_t now) {
         unsigned n = piano_contract_next(&c, now, bytes);
         if (n && piano_adsp_send(runtime.channel, bytes, n)) piano_contract_timeout(&c, now);
     }
-    if (!s.readingPdos && (!verify || s.attemptedPdos)) {
+    if (!s.readingPdos && (!verify || s.attemptedPdos || b.queued)) {
         unsigned n = pagani_bm_next(&b, bytes);
         if (n) {
-            if (piano_adsp_send(runtime.channel, bytes, n)) pagani_bm_timeout(&b);
-            else {
+            if (b.set_in_flight) {
+                IOLockLock(runtime.lock);
+                runtime.inbox.expect(b.flight, s.epoch, s.pd);
+                IOLockUnlock(runtime.lock);
+            }
+            const int error = piano_adsp_send(runtime.channel, bytes, n);
+            const bool otgWrite = s.otg.submitted(b, !error);
+            if (error && !otgWrite) pagani_bm_send_failed(&b, error);
+            if (!error) {
+                s.input.submitted(b);
+                if (b.set_in_flight && b.flight.tag) s.model.submitted();
                 // The vendor kernel waits 2.5 s for the answer to a write.
                 s.deadline = now + (b.set_in_flight ? 2500 : 1000);
                 if (s.firstQuery) { s.firstQuery = false; flag("FirstQueryQueued", true); }
@@ -622,7 +702,7 @@ static void worker(void *, wait_result_t) {
         Frame packet;
         IOLockLock(runtime.lock);
         bool up = runtime.up;
-        uint32_t epoch = runtime.epoch, dropped = runtime.dropped;
+        uint32_t epoch = runtime.epoch, dropped = runtime.inbox.dropped;
         IOLockUnlock(runtime.lock);
         uint32_t pd;
         bool ready = piano_qrtr_charger_pd(&pd) == pdUp && up;
@@ -633,26 +713,41 @@ static void worker(void *, wait_result_t) {
         // received during or right after s2idle is never spuriously timed out.
         for (;;) {
             IOLockLock(runtime.lock);
-            if (!runtime.count || runtime.epoch != epoch || runtime.up != up) {
+            if (runtime.inbox.empty() || runtime.epoch != epoch || runtime.up != up) {
                 IOLockUnlock(runtime.lock);
                 break;
             }
-            packet = runtime.inbox[runtime.head];
-            runtime.head = (runtime.head + 1) % slots;
-            --runtime.count;
+            runtime.inbox.pop(packet);
             IOLockUnlock(runtime.lock);
             if (ready) dispatch(packet, uptimeMs());
         }
+        IOLockLock(runtime.lock);
+        const OtgRequest request = ready && runtime.epoch == epoch && runtime.otgPD == pd ?
+            runtime.otgRequest : OtgRequest{};
+        const VbusAcks acks = runtime.inbox.vbus;
+        runtime.inbox.vbus = {};
+        IOLockUnlock(runtime.lock);
+        if (session.otg.acknowledge(session.battery, acks)) session.input.refresh(session.battery);
+        if (request.on && request.notifications != session.otg.request.notifications) session.model.requestUsbRelease();
+        if (session.otg.observe(request)) session.input.refresh(session.battery);
         uint64_t now = uptimeMs();
         if (ready) pump(now);
         feedPump(now);
         IOLockLock(runtime.lock);
         if (portEvents && runtime.epoch == session.epoch) {
             observation = piano_usbc_observe(&session.contract, true, ready, now);
-            observation.generation = observationGeneration;
             observationPD = session.pd;
+            runtime.unplugs = session.role.unplugs;
+            pendingObservation = session.role.pending(session.contract, observation, observationGeneration);
+            const PbmState &b = session.battery;
+            const bool inputOnline = session.input.online(b, true);
+            // The reader chooses the connector report for a new or running
+            // host. Power still comes from the charger's current state.
+            runtime.portPowered = session.role.powerDirectionKnown(session.contract) &&
+                session.contract.connected && runtime.otgPD == session.pd &&
+                session.otg.portReady(session.contract.sink, inputOnline, runtime.otgRequest);
         }
-        if (!runtime.count && !runtime.wake) {
+        if (runtime.inbox.empty() && !runtime.wake) {
             uint64_t deadline;
             unsigned delay = !ready ? 1000 : session.contract.stage != PianoContractIdle ? 100 : 1000;
             // A pump session's refresh comes on time.
@@ -729,8 +824,13 @@ class ErhaiPower : public IOService {
     OSDeclareDefaultStructors(ErhaiPower)
 public:
     void stop(IOService *provider) override {
-        // The worker returns to 5 V and drops its sleep assertion on its next decision.
+        // Withdraw host power and wake the worker to turn off the USB output.
         __atomic_store_n(&erhaipower::pdStop, true, __ATOMIC_RELAXED);
+        if (IOLock *lock = __atomic_load_n(&erhaipower::snapshotLock, __ATOMIC_ACQUIRE)) {
+            IOLockLock(lock);
+            erhaipower::signal();
+            IOLockUnlock(lock);
+        }
         IOService::stop(provider);
     }
     IOReturn setProperties(OSObject *properties) override {

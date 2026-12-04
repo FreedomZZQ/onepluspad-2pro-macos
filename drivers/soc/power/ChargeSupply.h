@@ -47,6 +47,7 @@ struct PumpRoute {
     static constexpr unsigned retryMaxShift = 4;
     static constexpr uint64_t reserveMs = 15000;      // a retry from raised power waits this long for 5 V
     static constexpr uint32_t idleMinUV = 4000000, idleMaxUV = 5500000;
+    static bool safeToSource(int32_t vbusUV) { return vbusUV >= 0 && uint32_t(vbusUV) <= idleMaxUV; }
     static constexpr uint64_t resetMs = 3000;         // a SUPERVOOC reset is not a removal within this
     static constexpr uint32_t presentUV = 2500000;    // ... nor later with VBUS above this
     // A withdrawn session that has not reported closed within this is taken

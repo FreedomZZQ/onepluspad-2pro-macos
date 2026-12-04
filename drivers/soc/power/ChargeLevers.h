@@ -86,7 +86,8 @@ struct Levers {
     bool scripted = false;            // the write in flight is the script's
 
     bool same(Lever l, uint32_t v) const { return applied[l].known && applied[l].value == v; }
-    void forget() { for (Applied &a : applied) a = {}; inFlight = false; }
+    void forgetValues() { for (Applied &a : applied) a = {}; }
+    void forget() { forgetValues(); inFlight = false; }
 
     // The final enable only once FV and FCC hold what this plan wants.
     bool enable(const Plan &p) const {

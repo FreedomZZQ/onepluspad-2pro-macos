@@ -2,23 +2,66 @@
 # Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 --- a/package/PianoUsbHost/ControllerLoan.h
 +++ b/package/PianoUsbHost/ControllerLoan.h
-@@ -10,13 +10,13 @@
+@@ -9,15 +9,38 @@
+   LoanPhase phase=LoanPhase::idle;
    uint64_t deadline=0;
    bool diagnostic=false,sawDevice=false,latched=false;
-   bool begin(uint64_t now,uint32_t budgetMs,bool test) {
+-  bool begin(uint64_t now,uint32_t budgetMs,bool test) {
 -    if(!budgetMs || budgetMs>3600000 || latched || (phase!=LoanPhase::idle && phase!=LoanPhase::device))return false;
 -    diagnostic=test;deadline=now+budgetMs;sawDevice=false;latched=true;phase=LoanPhase::starting;return true;
++  uint32_t generation = 0, unplugsAtStart = 0;
++  bool ran = false;
++  bool begin(uint64_t now,uint32_t budgetMs,bool test,uint32_t portGeneration = 0,uint32_t unplugs = 0) {
 +    if((test && (!budgetMs || budgetMs>3600000)) || latched || (phase!=LoanPhase::idle && phase!=LoanPhase::device))return false;
++    generation = portGeneration;
++    unplugsAtStart = unplugs;
++    ran = false;
 +    diagnostic=test;deadline=test ? now+budgetMs : 0;sawDevice=false;latched=true;phase=LoanPhase::starting;return true;
    }
-   void started() {if(phase==LoanPhase::starting)phase=LoanPhase::host;}
-   LoanEnd end(uint64_t now,bool relay,bool connected,bool hostRole,bool devicePresent) {
+-  void started() {if(phase==LoanPhase::starting)phase=LoanPhase::host;}
+-  LoanEnd end(uint64_t now,bool relay,bool connected,bool hostRole,bool devicePresent) {
++  void started() {
++    if (phase != LoanPhase::starting) return;
++    phase = LoanPhase::host;
++    ran = true;
++  }
++  // Data can stay connected while a dock switches to a different supply.
++  bool hostAllowed(bool dataHost, bool powerReady, uint32_t portGeneration) const {
++    if (phase == LoanPhase::host && !diagnostic && generation != portGeneration) return false;
++    return dataHost && powerReady;
++  }
++  // The observer may see a new hub between two polls. Once the running
++  // host has returned the controller, let the new hub qualify on its own.
++  // A failed start needs proof of unplug. An unsafe return stays held.
++  bool rearm(uint32_t portGeneration, uint32_t unplugs = 0) {
++    if (phase != LoanPhase::device || !latched || diagnostic) return false;
++    if (unplugsAtStart == unplugs && (!ran || generation == portGeneration)) return false;
++    disconnected();
++    return true;
++  }
++  LoanEnd end(uint64_t now,bool relay,bool connected,bool hostRole,bool devicePresent,bool powerReady = true) {
      if(phase!=LoanPhase::starting && phase!=LoanPhase::host)return LoanEnd::none;
 -    if(now>=deadline)return LoanEnd::timeout;
+-    if(!relay && !diagnostic)return LoanEnd::relay;
 +    if(deadline && now>=deadline)return LoanEnd::timeout;
-     if(!relay && !diagnostic)return LoanEnd::relay;
++    if(!diagnostic && (!relay || (connected && !powerReady)))return LoanEnd::relay;
      if(diagnostic) {if(devicePresent)sawDevice=true;return sawDevice&&!devicePresent?LoanEnd::unplug:LoanEnd::none;}
      if(!connected)return LoanEnd::unplug;
+     if(!hostRole)return LoanEnd::role;
+@@ -27,8 +50,12 @@
+     if(phase!=LoanPhase::starting && phase!=LoanPhase::host)return false;
+     phase=LoanPhase::returning;return true;
+   }
+-  void returned(bool stopped,bool deviceRole,bool reclaimed) {
++  void returned(bool stopped,bool deviceRole,bool reclaimed, LoanEnd reason = LoanEnd::failure) {
+     phase=stopped&&deviceRole&&reclaimed?LoanPhase::device:LoanPhase::held;deadline=0;
++    // A connector read can interrupt startup or a running host. After a
++    // clean return, wait for the same dock to qualify again on fresh data.
++    if (phase == LoanPhase::device && !diagnostic && reason == LoanEnd::relay)
++      disconnected();
+   }
+   void disconnected() {if(phase==LoanPhase::device || phase==LoanPhase::idle)latched=false;}
+ };
 --- a/package/PianoUsbHost/PianoUsbHost.cpp
 +++ b/package/PianoUsbHost/PianoUsbHost.cpp
 @@ -89,7 +89,7 @@
@@ -91,18 +134,43 @@
      if (notReady) {
        note("usb-a2d Apple ready USBCMD %08x USBSTS %08x ports %u PPC %u powered %u", cmd, sts, h.x.maxPorts, h.x.ppc, portsPowered);
        loanFailure(notReady);
-@@ -1807,8 +1809,8 @@
+@@ -1801,10 +1803,11 @@
+     if (unplugged && !diagnostic) gLoan.disconnected();
+     if (bootArg("piano-usbhost-test-loan", 0)) a = SwitchAction::none;
+     if (diagnostic && ready && w.ucsiReady && gLoan.phase == LoanPhase::idle && nowMs() >= __atomic_load_n(&gLoanRequestAt, __ATOMIC_ACQUIRE)) a = SwitchAction::toHost;
++    LoanEnd reason = LoanEnd::none;
+     bool present = false;
+     if (gLive.active) {
+       for (unsigned i = 1; i <= gLive.x.maxPorts; ++i) present |= (gHal.rd(portscAt(gLive.x, i)) & kPortCcs) != 0;
+-      const LoanEnd reason = gLoan.end(nowMs(), ready, v.connected, hostWitness, present);
++      reason = gLoan.end(nowMs(), ready, v.connected, hostWitness, present, portPowered);
+       if (reason != LoanEnd::none) {
+         note("usb-a2b loan END reason %s present %u", loanEndName(reason), present);
+         a = SwitchAction::toDevice;
+@@ -1813,8 +1816,8 @@
      if (a == SwitchAction::toHost) {
        if (!dwc3Owns || !sharedDomain(diagnostic)) {
          rs.defer(nowMs() + 2000);
 -      } else if (gLoan.begin(nowMs(), gArgs.back * 1000, diagnostic)) {
 -        note("usb-a2b loan BEGIN budget-s %u diagnostic %u VBUS-witness %d", gArgs.back, diagnostic, v.vbus);
-+      } else if (gLoan.begin(nowMs(), gArgs.diagnosticSeconds <= 3600 ? gArgs.diagnosticSeconds * 1000 : 0, diagnostic)) {
++      } else if (gLoan.begin(nowMs(), gArgs.diagnosticSeconds <= 3600 ? gArgs.diagnosticSeconds * 1000 : 0, diagnostic, previous.generation, unplugs)) {
 +        note("usb-a2b loan BEGIN budget-s %u diagnostic %u VBUS-witness %d", diagnostic ? gArgs.diagnosticSeconds : 0, diagnostic, v.vbus);
          __atomic_store_n(&gLoanRequest, 2u, __ATOMIC_RELEASE);
          uint32_t st = dwc3Ask(pianousb::kAskRelease, 2000);
          if (st == pianousb::kHoDevice) st = dwc3Ask(pianousb::kAskState, 0);
-@@ -1899,7 +1901,7 @@
+@@ -1836,9 +1839,9 @@
+     } else if (a == SwitchAction::toDevice && gLoan.returning()) {
+       const bool stopped = liveDown(gLive);
+       const bool reclaimed = stopped && dwc3Ask(pianousb::kAskReclaim, 5000) == pianousb::kHoDevice;
+-      gLoan.returned(stopped, stopped, reclaimed);
++      gLoan.returned(stopped, stopped, reclaimed, reason);
+       rs.done(a, reclaimed);
+-      rs.failedThisConnection = true; // no re-entry on the same cable after expiry
++      rs.failedThisConnection = gLoan.latched;
+       note("usb-a2b loan RETURN %s domain-pinned %u", reclaimed ? "device" : "FAILED held for boot guard", sharedDomain(false));
+     }
+     if (gLive.active && nowMs() >= gLive.nextPoll) {
+@@ -1905,7 +1908,7 @@
      note("level %u: ErhaiPower owns UCSI; handoff %u", gArgs.level, gArgs.handoff);
      if (gArgs.handoff && usb >= 2) {
        note("usb-a2b shared domain: PianoDwc3 is the sole initializer; borrower waits for ready");
@@ -111,3 +179,36 @@
        gArgs.irq = 0; // retain the gadget's SPI handler; host uses the poll path
      } else if (gArgs.handoff && gArgs.smmu) {
        stage(9, gArgs.smmu == 2 ? "SMMU: stream 0x40 through an identity-mapped write-back context bank" : "SMMU: stream 0x40 through a bypass bank");
+--- a/package/PianoUsbHost/PortRole.h
++++ b/package/PianoUsbHost/PortRole.h
+@@ -27,6 +27,8 @@
+   bool gpioRead = false, gpioHigh = false;
+   bool typecValid = false;
+   TypecView typec;
++
++  bool detached() const { return ucsiReady && ucsi.valid && !ucsi.connected; }
+ };
+ 
+ // Use only the owner's committed snapshot; expired/invalid data cannot leave
+@@ -102,16 +104,19 @@
+   Role current = Role::device;       // the controller's role as we left it (device: PianoDwc3's or the firmware's)
+   Role wanted = Role::device;
+   uint64_t wantedSince = 0;
++  uint32_t generation = 0;
+   bool failedThisConnection = false; // a host attempt failed: not again until the partner goes away
+   bool deferred = false;             // the device side asked us to wait (PianoDwc3 still starting): retry at deferUntil
+   uint64_t deferUntil = 0;
+   uint32_t toHost = 0, toDevice = 0, failures = 0, wouldSwitch = 0;
+ 
+   // The decision of this moment (none: device mode stays armed, as device), whether a cable is in. Returns what to do now.
+-  SwitchAction step(Role decided, bool connected, uint64_t now)
++  SwitchAction step(Role decided, bool connected, uint64_t now, uint32_t portGeneration = 0)
+   {
+     const Role want = decided == Role::host ? Role::host : Role::device;
+-    if (want != wanted) {
++    // A new hub gets the full debounce even if both reads reported host.
++    if (want != wanted || generation != portGeneration) {
++      generation = portGeneration;
+       wanted = want;
+       wantedSince = now;
+       if (want == Role::host && current == Role::device && !enabled) wouldSwitch++;

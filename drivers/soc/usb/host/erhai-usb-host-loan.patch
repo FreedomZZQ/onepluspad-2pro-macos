@@ -1,5 +1,14 @@
 --- a/package/PianoUsbHost/PianoUsbHost.cpp
 +++ b/package/PianoUsbHost/PianoUsbHost.cpp
+@@ -72,7 +72,7 @@
+ #include "UcsiClient.h"       // levels 3/4: the UCSI client (H4)
+ #include "PortRole.h"         // the witnesses and the role switch
+ #include "UsbHandoff.h"       // PianoDwc3's side of the hand-off (package/PianoDwc3)
+-#include <PianoUsbcContract.h>   // PianoPower's USB-C relay (UCSI)
++#include <UsbPort.h>
+ #include <PianoAdspContract.h>   // PianoPower's USB-C port events (the port notifications, read only)
+ 
+ SYSCTL_DECL(_kern);
 @@ -141,7 +141,7 @@
    gArgs.uor = bootArg("piano-usbhost-uor", 0);           // level 4: SET_UOR once per generation (1 DFP, 2 UFP); a test switch
    if (gArgs.uor > 2) gArgs.uor = 0;
@@ -167,8 +176,8 @@
    PortView v;
 -  bool ready = false, uorSent = false;
 -  uint32_t generation = 0, moves = 0, panLogged = 0;
-+  bool ready = false;
-+  uint32_t panLogged = 0;
++  bool ready = false, portPowered = false;
++  uint32_t panLogged = 0, unplugs = 0;
    uint8_t lastPan[3] = {0xff, 0xff, 0xff};
    char line[400], lastLine[400] = "";
    if (gArgs.handoff == 6) {
@@ -176,8 +185,7 @@
      // must never consume a controller loan or erase its own failure evidence.
      if (!controllerClassPresent()) { stage(-40, "A2 class unavailable before release"); return; }
 -    if (bootArg("piano-usbhost-test-loan", 0)) registerLoanSysctl();
--  }
-+  }
+   }
 +  if (gArgs.handoff && bootArg("piano-usbhost-test-loan", 0)) registerLoanSysctl();
    PianoUsbcObservation previous = {};
 -  if (shared && gArgs.uor) note("ucsi: SET_UOR disabled: PianoPower owns the mailbox");
@@ -223,15 +231,18 @@
        const PortNotification p = decodePort(msg.data, msg.length);
        if (!p.ok || p.port != 0) continue;
        w.panSeen = true;
-@@ -1871,7 +1761,7 @@
+@@ -1871,9 +1761,9 @@
          lastPan[2] = uint8_t(p.svid);
        }
      }
 -    if (shared) {
 +    if (ucsiOn) {
        PianoUsbcObservation observed = {};
-       piano_usbc_observation(&observed);
+-      piano_usbc_observation(&observed);
++      portPowered = erhai_usb_port_observation(&observed, gLoan.phase == LoanPhase::host && !gLoan.diagnostic, &unplugs);
        const bool fresh = observePort(w, observed, now);
+       if (fresh != ready || observed.generation != previous.generation || observed.seq != previous.seq) {
+         if (observed.generation != previous.generation) w.panSeen = false;
 @@ -1884,41 +1774,14 @@
               w.ucsi.connected, w.ucsi.provider, w.ucsi.partnerType);
        }
@@ -275,7 +286,26 @@
        if (strcmp(line, lastLine)) {
          note("port: %s", line);
          strlcpy(lastLine, line, sizeof lastLine);
-@@ -1942,7 +1805,7 @@
+@@ -1927,9 +1790,15 @@
+     // A diagnostic request is allowed once only after CDC + ssh baseline;
+     // it does not claim to have negotiated VBUS or a Type-C host partner.
+     bool diagnostic = __atomic_load_n(&gLoanRequest, __ATOMIC_ACQUIRE) == 1;
+-    const bool hostWitness = ready && v.known && v.connected && v.vbus == 1 && v.role.role == Role::host;
+-    SwitchAction a = rs.step(hostWitness ? Role::host : Role::device, v.connected, now);
+-    if (!v.connected && !diagnostic) gLoan.disconnected();
++    // A dock with its own power can be the USB device while charging the tablet.
++    if (ready && gLoan.rearm(previous.generation, unplugs)) rs.failedThisConnection = false;
++    const bool dataHost = ready && v.known && v.connected && v.role.role == Role::host;
++    const bool hostWitness = gLoan.hostAllowed(dataHost, portPowered, previous.generation);
++    // An unavailable status withdraws the host role. Only an observed
++    // unplug clears a failed start and allows another attempt.
++    const bool unplugged = w.detached();
++    SwitchAction a = rs.step(hostWitness ? Role::host : Role::device, !unplugged, now, previous.generation);
++    if (unplugged && !diagnostic) gLoan.disconnected();
+     if (bootArg("piano-usbhost-test-loan", 0)) a = SwitchAction::none;
+     if (diagnostic && ready && w.ucsiReady && gLoan.phase == LoanPhase::idle && nowMs() >= __atomic_load_n(&gLoanRequestAt, __ATOMIC_ACQUIRE)) a = SwitchAction::toHost;
+     bool present = false;
+@@ -1942,7 +1811,7 @@
        } else if (gLoan.diagnostic) a = SwitchAction::none;
      }
      if (a == SwitchAction::toHost) {
@@ -284,7 +314,7 @@
          rs.defer(nowMs() + 2000);
        } else if (gLoan.begin(nowMs(), gArgs.back * 1000, diagnostic)) {
          note("usb-a2b loan BEGIN budget-s %u diagnostic %u VBUS-witness %d", gArgs.back, diagnostic, v.vbus);
-@@ -1977,7 +1840,7 @@
+@@ -1977,7 +1846,7 @@
        gLive.nextPoll = nowMs() + gArgs.period;
      }
      // Sleep until woken or the next deadline (none: no timer at all).
@@ -293,7 +323,7 @@
      const auto earliest = [&deadline](uint64_t t) { if (t && (!deadline || t < deadline)) deadline = t; };
      earliest(rs.deadline());
      if (gLive.active) { earliest(gLive.nextPoll); earliest(gLoan.deadline); }
-@@ -2014,26 +1877,17 @@
+@@ -2014,26 +1883,17 @@
  bool PianoUsbHost::start(IOService *provider)
  {
    if (!IOService::start(provider)) return false;
@@ -325,7 +355,7 @@
    }
    // Levels 3/4: the port manager. The switch needs the controller: free (piano-usb < 2) or PianoDwc3's hand-off (piano-usb-handoff=1).
    if ((gArgs.level == 3 || gArgs.level == 4) && gArgs.handoff && usb >= 2 && !bootArg("piano-usb-handoff", 0)) {
-@@ -2042,14 +1896,8 @@
+@@ -2042,14 +1902,8 @@
      gArgs.handoff = 0;
    }
    if (gArgs.level == 3 || gArgs.level == 4) {

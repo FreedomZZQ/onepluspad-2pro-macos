@@ -175,6 +175,7 @@ def usb_version():
     usb = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['usb']
     state = hashlib.sha256(json.dumps(usb, sort_keys=True).encode())
     state.update((REPO / 'pins/usb-host.lock.toml').read_bytes())
+    state.update((REPO / 'drivers/soc/power/UsbPort.h').read_bytes())
     for path in sorted((REPO / 'drivers/soc/usb/host').iterdir()):
         if path.suffix in ('.patch', '.json', '.py'):
             state.update(path.name.encode() + path.read_bytes())

@@ -212,7 +212,8 @@ def usb_host():
             run('patch', '--batch', '--fuzz=0', '-p1', '-d', stage, '-i', host / name)
         pkg = stage / 'package'
         compile_driver('PianoUsbHost', [pkg / 'PianoUsbHost/PianoUsbHost.cpp'],
-                       [pkg / name for name in ('PianoUsbHost', 'PianoDwc3', 'PianoPower', 'include')] + [INCLUDE],
+                       [pkg / name for name in ('PianoUsbHost', 'PianoDwc3', 'PianoPower', 'include')] +
+                       [DRIVERS / 'soc/power', INCLUDE],
                        descriptor=host / 'PianoUsbHost.json')
         abi = stage / 'tooling/k27/xhci-abi.py'
         base = INPUTS / 'desktop_collection.bin'

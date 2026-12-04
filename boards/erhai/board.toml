@@ -239,6 +239,8 @@ fixed_pd_mv = 9000
 fixed_pd_max_input_ua = 3000000
 # Input limit at 5 V for a charger known to speak SUPERVOOC (stock input-power-mw, 10 W).
 pump_source_5v_input_ua = 2000000
+# Current supplied to a bus-powered peripheral (qcom_battmgr.c, OTG_BOOST_CURRENT_MA).
+otg_boost_ma = 1250
 glink_channel = "PMIC_RTR_ADSP_APPS"
 ucsi_connector = 1
 

@@ -293,6 +293,11 @@ static void test_sets(void)
     CHECK(b.last_set_result == -60 && b.timeouts == timeouts + 1 && !b.set_in_flight);
     fw_answer(&f, request, reply);
     CHECK(pagani_bm_receive(&b, reply, 24) == PbmIgnored && b.ignored == ignored + 1);
+    /* A full local send queue has a definite result. No firmware reply is due. */
+    CHECK(pagani_bm_set(&b, PBM_OP_BATTERY_SET, PbmPropOplusChargeEnable, 0, 4) == 0);
+    CHECK(pagani_bm_next(&b, request) == 24);
+    pagani_bm_send_failed(&b, -1);
+    CHECK(b.last_set_result == -1 && b.timeouts == timeouts + 1 && !b.set_in_flight);
     /* the queue holds four */
     for (unsigned i = 0; i < PBM_PENDING_SETS; ++i) CHECK(pagani_bm_set(&b, PBM_OP_BATTERY_SET, 10, 1000000 + i, 3) == 0);
     CHECK(pagani_bm_set(&b, PBM_OP_BATTERY_SET, 10, 5, 3) == -1 && b.sets_dropped == 1);

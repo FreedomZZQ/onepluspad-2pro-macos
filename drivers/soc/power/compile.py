@@ -24,7 +24,8 @@ if board['battery_layout'] != 'oplus' or not 1 <= board['ucsi_connector'] <= 127
     f'#define ERHAI_UCSI_CONNECTOR {board["ucsi_connector"]}\n'
     f'#define ERHAI_FIXED_PD_MV {board["fixed_pd_mv"]}\n'
     f'#define ERHAI_PD_INPUT_MAX_UA {board["fixed_pd_max_input_ua"]}\n'
-    f'#define ERHAI_PUMP_SOURCE_5V_UA {board["pump_source_5v_input_ua"]}\n')
+    f'#define ERHAI_PUMP_SOURCE_5V_UA {board["pump_source_5v_input_ua"]}\n'
+    f'#define ERHAI_OTG_BOOST_MA {board["otg_boost_ma"]}\n')
 drivers = runpy.run_path(str(repo/'tools/build-support/drivers.py'))
 drivers['compile_driver']('ErhaiPower',
     [here/'ErhaiPower.cpp', here/'PowerSource.cpp', here/'protocol/BatteryBattmgr.c',
