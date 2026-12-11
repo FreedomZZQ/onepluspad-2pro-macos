@@ -3,6 +3,21 @@
 
 [中文](CHANGELOG.md)
 
+## 0.8.1
+
+2026-12-11
+
+Patch release: desktop widgets show their content, hidden networks can be joined, charging on a PPS charger no longer keeps stopping, the Lock Screen settings pane opens, and the boot menu counts down 5 seconds. Upgrade from `0.8.0` with `tools/install update`.
+
+- **Widgets** (#182, #189): the system keybag service answers lock-state queries (selectors 7, 17 and 35 on the device keybag) for every caller, as macOS does, so Weather, Calendar, Photos and other widgets show their content; a process holding an entitlement to authenticate or unlock the user (`console`, `device.verify`, `domain.select`, `stash.access`) that matches no rule, such as `loginwindow`, still cannot connect: the keybag never turns locked with the screen, and such a process that reads unlocked dismisses the lock screen on a wake; key wrapping and the keybag lifecycle stay limited to the existing callers.
+- **Screen-lock grace period** (#153): the keybag service implements the grace period of `aks_set_configuration` / `aks_get_configuration`, so the Lock Screen pane opens and `sysadminctl -screenLock` no longer fails with `MKBDeviceSetGracePeriod error -1`; a change requires a passcode or ACM credential, and the value is kept in memory and does not yet affect whether a wake asks for the password.
+- **Hidden networks** (#188): a scan that names a network the list does not name first sends a round of active probes carrying the name on 5 GHz and on 2.4 GHz and answers once the list is published; every other scan is answered from the list at once, as before.
+- **PPS charging** (#186): a PPS session counts as delivered only once its pumps measure 300 mA, so a charger that cannot hold PPS charges steadily at 9 V and retries back off at 30, 120 and 480 seconds (PPS used to be retried about every 30 seconds, each try suspending the input; in a 15-minute simulation the time without input fell from 155 to 35 seconds). `ErhaiPump` adds each retry's reason, `LastRetry`, and readings, `RearmDiffMV`, `RearmIbusMA` and `RearmSetMV`.
+- **Full when warm** (#165): a full at the warm region's float voltage above 45 °C and below 100% no longer reports `FullyCharged`; it shows as not charging and charging resumes once the battery cools, as on the stock system.
+- **USB cold start** (#179): when the firmware leaves the USB30 clocks off and the shared SMMU identity domain is in use, power-up and the stopped device are prepared before the stream is configured. Thanks to @EnglandLobster.
+- **Boot menu** (#174): the multi-OS menu's default countdown goes from 3 to 5 seconds.
+- **Documentation**: the installation guide warns against ColorOS 17 (community reports say its bootloader cannot enter fastboot); `SECURITY` describes the keybag service's lock state and grace period.
+
 ## 0.8.0
 
 2026-12-11
